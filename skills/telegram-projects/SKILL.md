@@ -9,7 +9,9 @@ Use `bb telegram-projects status --json` and `chat-status --json` for diagnostic
 
 The owner's Telegram menu supports /project, /projects, /menu, /chats, /new, /model, /section, /history, /stop, /disconnect and /tasks. Additional Telegram topics bind through /project. A new session starts on its first text/voice message; existing sessions connect explicitly and remain visible in BB. Only bound threads and Lane Pilot tasks are observed. Do not attach unrelated or hidden chats automatically.
 
-Settings chatEnabled and richReplies control conversations and native Rich Messages. Incoming text/voice uses the existing owner-only companion, a durable local spool, and BB SDK. It is the only Telegram poller: never start another getUpdates/webhook receiver with the token. Voice uses BB system.transcribeVoice; do not request separate credentials. Questions depend on provider support; complex forms link to BB.
+For a new Telegram topic with forwarded content, wait for the single destination picker. A comment updates the batch. Choosing a chat sends all text, transcribed voice, screenshots and files together. Replies to an already connected conversation stay in its original topic. /menu reopens the picker and /cancel discards it. Keep batches private. Limit 100 messages, 20 MB per file, 24 hours idle retention. If submission is uncertain check BB before retrying.
+
+Settings chatEnabled and richReplies control conversations and native Rich Messages. Use the plugin's built-in owner-only Telegram receiver and BB SDK for forwarding. A companion spool is optional. Keep a single Telegram poller and never start another getUpdates/webhook receiver with the token. Voice uses BB system.transcribeVoice; do not request separate credentials. Questions depend on provider support; complex forms link to BB.
 
 Personal host paths and IDs remain fixed; token stays in the private config. Keep plugin storage on updates. Unknown mutation outcomes must be checked, not automatically replayed. Read README.md and docs/usage.md in the source repository for limits and recovery. Never print token values or private message queues.
 

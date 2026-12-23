@@ -1,3 +1,4 @@
+import { fileInfo } from "./forwarding";
 import type { ChatInput } from "./chat";
 
 export type Ingress =
@@ -23,29 +24,52 @@ export function routeUpdate(
   if (!m || m.chat?.type !== "private" || from?.id !== m.chat?.id)
     return { kind: "ignore", callbackId };
   if (owner === undefined) {
+    if (m.forward_origin || m.forward_date)
+      return { kind: "ignore", callbackId };
     const code = /^\/start(?:@\w+)?\s+(\S+)\s*$/.exec(m.text ?? "")?.[1];
     return !cq && pairCode && code === pairCode
       ? { kind: "pair", userId: from.id }
       : { kind: "ignore", callbackId };
   }
   // A stranger chat gets one sentence (the server says it once per person), never the conversation.
-  if (from.id !== owner) return cq ? { kind: "ignore", callbackId } : { kind: "stranger", chatId: m.chat.id };
+  if (from.id !== owner)
+    return cq
+      ? { kind: "ignore", callbackId }
+      : { kind: "stranger", chatId: m.chat.id };
   const callback: string | undefined = cq?.data;
   if (callback && !callback.startsWith("bb:") && !callback.startsWith("ph:"))
     return { kind: "ignore", callbackId };
+  const forwarded =
+    !cq &&
+    Boolean(m.forward_origin || m.forward_date || m.is_automatic_forward);
+  const attachment = cq ? undefined : fileInfo(m, forwarded);
   const text: string | undefined =
     typeof m.text === "string"
       ? m.text
       : m.forum_topic_created
         ? "/project"
-        : undefined;
+        : m.caption;
   const topicId = m.message_thread_id ?? 0;
-  if (!callback && text?.match(/^\/tasks(?:@\w+)?(?:\s|$)/))
+  if (
+    !callback &&
+    !forwarded &&
+    !attachment &&
+    !m.voice &&
+    !m.audio &&
+    m.text?.match(/^\/tasks(?:@\w+)?(?:\s|$)/)
+  )
     return { kind: "tasks", topicId };
   // Not text: a sticker, a location, a video note — a polite refusal instead of silence.
-  if (!callback && !text && !m.voice && !m.audio && !m.document && !m.photo)
+  if (
+    !callback &&
+    !m.text &&
+    !m.forum_topic_created &&
+    !m.voice &&
+    !m.audio &&
+    !attachment
+  )
     return { kind: "refuse", topicId };
-  const v = m.voice ?? m.audio;
+  const v = !attachment && (m.voice ?? m.audio);
   return {
     kind: "chat",
     callbackId,
@@ -54,6 +78,14 @@ export function routeUpdate(
       ownerId: owner,
       chatId: owner,
       topicId,
+      ...(forwarded && { forwarded: true }),
+      ...(attachment && { attachment }),
+      ...(!cq &&
+        m.forum_topic_created && {
+          topicCreated: m.forum_topic_created.is_name_implicit
+            ? ("implicit" as const)
+            : ("manual" as const),
+        }),
       messageId: m.message_id,
       text: callback ? undefined : text?.slice(0, 16000),
       callback,

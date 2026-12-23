@@ -5,6 +5,7 @@ import {
   diagnosisSchema,
   diagnose,
 } from "./settings";
+import { fileLimit } from "./forwarding";
 import { ChatBridge } from "./chat";
 import { routeUpdate } from "./ingress";
 import { menuCommands } from "./commands";
@@ -35,6 +36,7 @@ import {
 } from "node:fs";
 import {
   telegram,
+  downloadTelegramFile,
   transcribeTelegramVoice,
   checkBot,
   readEnvToken,
@@ -1363,6 +1365,12 @@ export default async function plugin(bb: BbPluginApi) {
                 confirmNewChat: () => confirmNewChat,
                 language: () => language,
                 wake: wakeChat,
+                botName: () => username,
+                hiddenTargets: async () => new Set(
+                  (await settings.get()).hideWithFolders ? (await folderState()).hidden : [],
+                ),
+                download: (file) =>
+                  downloadTelegramFile(botToken, bridgeSignal, file.fileId, fileLimit, file.size),
                 transcribe: (v) =>
                   transcribeTelegramVoice(botToken, bb.sdk, v, bridgeSignal),
               });
@@ -1486,7 +1494,7 @@ export default async function plugin(bb: BbPluginApi) {
               }
             } else if (route.kind === "refuse") {
               await tg("sendMessage", { message_thread_id: route.topicId || undefined, text: translate(cfg.language as "ru" | "en", "Я читаю текст, голосовые, фото и файлы. Напиши словами, что сделать.") }).catch(() => {});
-            } else if (route.kind === "chat" && (route.input.callback?.startsWith("ph:") || (route.input.replyTo && store.get("phmsg:" + route.input.replyTo)))) {
+            } else if (route.kind === "chat" && (route.input.callback?.startsWith("ph:") || (!route.input.forwarded && !route.input.attachment && route.input.replyTo && store.get("phmsg:" + route.input.replyTo)))) {
               await handlePhaseInput(route.input, cfg.language as "ru" | "en");
             } else if (route.kind === "chat" && cfg.chatEnabled && bridge) {
               bridge.accept(route.input);

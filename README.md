@@ -11,6 +11,12 @@ Telegram Projects connects BB projects and conversations to a private Telegram b
 
 See [Usage](docs/usage.md) for the Telegram interaction guide, [Overview](docs/overview.md) for capabilities, and [Deployment](docs/deployment.md) for setup requirements.
 
+## Пересылка в личном чате с ботом
+
+Перешли сообщения вместе со скриншотами или файлами. Даже если Telegram открыл New Thread, дождись одной карточки «Куда отправить?». Проверь количество сообщений и вложений, при желании допиши поручение. Нажми кнопку нужного чата или выбери проект для нового. Обычная переписка в подключённом чате продолжает работать.
+
+Пока подборка не отправлена, `/menu` возвращает выбор и `/cancel` отменяет пересылку. [Подробности и ограничения](docs/usage.md#forwarding).
+
 ## Documentation
 
 - [Architecture](docs/architecture.md)

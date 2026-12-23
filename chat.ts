@@ -1,3 +1,13 @@
+import {
+  attachmentSchema,
+  batchKey,
+  collect,
+  fileLimit,
+  prepareBatch,
+  welcomeKey,
+  type Batch,
+  type Attachment,
+} from "./forwarding";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { translate, type Language } from "./locale";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -31,6 +41,9 @@ export const inputSchema = z.object({
   topicId: z.number().int().nonnegative(),
   messageId: z.number().int(),
   text: z.string().max(16000).optional(),
+  forwarded: z.boolean().optional(),
+  topicCreated: z.enum(["implicit", "manual"]).optional(),
+  attachment: attachmentSchema.optional(),
   callback: z.string().max(64).optional(),
   replyTo: z.number().int().optional(),
   voice: z
@@ -85,6 +98,7 @@ type Outbox = {
   rich?: boolean;
   editId?: number;
   sentId?: number;
+  batch?: { id: string; revision: string; ownerId: number };
   retryAt: number;
   at: number;
   error?: string;
@@ -155,6 +169,9 @@ export class ChatBridge {
       rich: () => boolean;
       /** A new chat starts only after the owner's whole «да» to its first message. */
       confirmNewChat?: () => boolean;
+      botName?: () => string;
+      hiddenTargets?: () => Promise<Set<string>>;
+      download?: (file: Attachment) => Promise<Uint8Array>;
       transcribe?: (v: NonNullable<ChatInput["voice"]>) => Promise<string>;
     },
   ) {}
@@ -163,11 +180,17 @@ export class ChatBridge {
   }
   forget(topicId: number) {
     this.s.del("chat:binding:" + topicId);
+    this.s.del("chat:draft:" + topicId);
+    this.s.del(batchKey(topicId));
+    this.s.del(welcomeKey(topicId));
   }
   bindings() {
     return this.s.list<Binding>("chat:binding:").map((x) => x.value);
   }
   private save(b: Binding) {
+    const old = this.s.get<Binding>("chat:binding:" + b.topicId);
+    if (old && old.projectId !== b.projectId)
+      this.s.del("chat:draft:" + b.topicId);
     this.s.put("chat:binding:" + b.topicId, b);
   }
   private binding(topicId: number): Binding | undefined {
@@ -194,7 +217,7 @@ export class ChatBridge {
     return b;
   }
   private button(
-    b: Binding,
+    b: Pick<Binding, "topicId" | "revision">,
     kind: string,
     text: string,
     arg?: string,
@@ -263,6 +286,7 @@ export class ChatBridge {
     id = fresh(),
     rich = false,
     editId?: number,
+    batch?: Outbox["batch"],
   ) {
     const context = this.navigation.getStore();
     if (
@@ -280,6 +304,7 @@ export class ChatBridge {
       keys,
       rich,
       editId,
+      batch,
       revision: /^(event|end|question|progress):/.test(id)
         ? id.split(":")[1]
         : undefined,
@@ -349,7 +374,12 @@ export class ChatBridge {
         );
         this.s.put(key, {
           ...r,
-          input: { ...r.input, text: undefined, voice: undefined },
+          input: {
+            ...r.input,
+            text: undefined,
+            voice: undefined,
+            attachment: undefined,
+          },
           state: "done",
         });
       }
@@ -382,7 +412,12 @@ export class ChatBridge {
         })
         .finally(() => {
           this.s.put(key, {
-            input: { ...r.input, text: undefined, voice: undefined },
+            input: {
+              ...r.input,
+              text: undefined,
+              voice: undefined,
+              attachment: undefined,
+            },
             state: "done",
             at: Date.now(),
           });
@@ -392,6 +427,7 @@ export class ChatBridge {
         });
       this.work.add(p);
     }
+    this.showDueMenus();
     if (!this.observed && Date.now() >= this.nextObserve) {
       this.nextObserve = Date.now() + 2000;
       this.observed = true;
@@ -775,6 +811,7 @@ export class ChatBridge {
         projectId: b.projectId,
         hostId: f.hostId,
         path: f.path,
+        limit: 50,
       });
       const env = envs.find(
         (e) =>
@@ -937,6 +974,454 @@ export class ChatBridge {
       keys,
     );
   }
+  private currentBatch(topicId: number) {
+    const batch = this.s.get<Batch>(batchKey(topicId));
+    if (
+      batch &&
+      (batch.expires <= Date.now() || batch.ownerId !== this.d.owner())
+    ) {
+      this.s.del(batchKey(topicId));
+      return;
+    }
+    return batch;
+  }
+  // The same per-topic lane serializes incoming updates and the delayed picker.
+  // Never send an empty auto-created topic's /project ahead of its first payload.
+  private showDueMenus() {
+    const due = [
+      ...this.s.list<Batch>("chat:batch:"),
+      ...this.s.list<{ topicId: number; ownerId: number; due: number }>(
+        "chat:welcome:",
+      ),
+    ];
+    for (const { key, value } of due) {
+      const { topicId, ownerId } = value;
+      if (this.lanes.has(topicId) || this.lanes.size >= 4) continue;
+      if (
+        ownerId !== this.d.owner() ||
+        ("expires" in value && value.expires <= Date.now())
+      ) {
+        this.s.del(key);
+        continue;
+      }
+      if (!value.due || value.due > Date.now()) continue;
+      this.lanes.add(topicId);
+      const job = (
+        "parts" in value ? this.batchMenu(value) : this.projects(topicId)
+      )
+        .then(() => {
+          if (!("parts" in value)) this.s.del(key);
+        })
+        .catch(() => {
+          this.lastError = "picker_unavailable";
+          this.s.put(key, { ...value, due: Date.now() + 10000 });
+        })
+        .finally(() => {
+          this.lanes.delete(topicId);
+          this.work.delete(job);
+          this.d.wake?.();
+        });
+      this.work.add(job);
+    }
+  }
+  private batchCard(batch: Batch, text: string, rows: Key[][], notice = "") {
+    if (this.currentBatch(batch.topicId)?.id !== batch.id) return;
+    const files = batch.parts.filter((p) => p.attachment);
+    const summary =
+      this.tr("Сообщений — ") +
+      batch.parts.length +
+      this.tr(", вложений — ") +
+      files.length;
+    this.s.atomic(() => {
+      this.s.put(batchKey(batch.topicId), { ...batch, due: undefined });
+      this.enqueue(
+        batch.topicId,
+        [notice, summary, text].filter(Boolean).join("\n\n"),
+        [
+          ...rows,
+          [this.button(batch, "batchCancel", this.tr("Отменить пересылку"))],
+        ],
+        fresh(),
+        false,
+        batch.card,
+        { id: batch.id, ownerId: batch.ownerId, revision: batch.revision },
+      );
+    });
+  }
+  private async visibleTargets() {
+    const hidden = await this.d.hiddenTargets?.();
+    return (projectId: string, folderId?: string) =>
+      !hidden?.has("p:" + projectId) &&
+      !(folderId && hidden?.has("f:" + folderId));
+  }
+  private async batchMenu(
+    batch: Batch,
+    action?: Action,
+    notice = "",
+  ): Promise<void> {
+    batch.revision = fresh();
+    delete batch.confirm;
+    const tooBig = batch.parts.find(
+      (p) => (p.attachment?.size ?? 0) > fileLimit,
+    );
+    if (batch.overflow || tooBig) {
+      this.batchCard(
+        batch,
+        batch.overflow
+          ? this.tr(
+              "Больше 100 сообщений. Отмени подборку и раздели её на части.",
+            )
+          : this.tr(
+              "Файл больше 20 МБ. Отмени подборку и отправь файл через BB. ",
+            ) + tooBig?.attachment?.name,
+        [],
+      );
+      return;
+    }
+    const visible = await this.visibleTargets();
+    const projects = (
+      await this.d.sdk.projects.list({ signal: this.d.signal })
+    ).filter((p) => p.kind === "standard" && visible(p.id));
+    const b = this.binding(batch.topicId);
+    if ((b && !visible(b.projectId, b.folderId)) || projects.length === 0)
+      return this.batchCard(
+        batch,
+        this.tr(
+          "Нет доступных проектов. Проверь видимость проектов и разделов в BB.",
+        ),
+        [],
+      );
+    const rows: Key[][] = [];
+    const size = 8;
+    const offset = Number(action?.extra ?? 0);
+    const pages = (kind: string, more: boolean, arg?: string) => {
+      const row = [];
+      if (offset > 0)
+        row.push(
+          this.button(
+            batch,
+            kind,
+            this.tr("← Назад"),
+            arg,
+            String(offset - size),
+          ),
+        );
+      if (more)
+        row.push(
+          this.button(
+            batch,
+            kind,
+            this.tr("Далее →"),
+            arg,
+            String(offset + size),
+          ),
+        );
+      if (row.length) rows.push(row);
+      rows.push([this.button(batch, "batchHome", this.tr("В начало"))]);
+    };
+    let question = this.tr("Куда отправить? Можно дописать комментарий здесь.");
+    if (action?.kind === "batchProjects" || action?.kind === "batchFind") {
+      const find = action.kind === "batchFind";
+      question = find
+        ? this.tr("В каком проекте искать чат?")
+        : this.tr("В каком проекте создать чат?");
+      for (const p of projects.slice(offset, offset + size))
+        rows.push([
+          this.button(
+            batch,
+            find ? "batchChats" : "batchNew",
+            label(p.name),
+            p.id,
+          ),
+        ]);
+      pages(action.kind, projects.length > offset + size);
+    } else if (action?.kind === "batchChats") {
+      const projectId = action.arg!;
+      const project = projects.find((p) => p.id === projectId);
+      if (!project)
+        return this.batchMenu(
+          batch,
+          undefined,
+          this.tr("Проект недоступен. Выбери другой."),
+        );
+      const chats = await this.d.sdk.threads.list({
+        projectId,
+        offset,
+        limit: size + 1,
+        includeHidden: false,
+        signal: this.d.signal,
+      });
+      question =
+        label(project.name) + " · " + this.tr("Выбери чат для отправки");
+      for (const t of chats.slice(0, size)) {
+        if (t.archivedAt || t.deletedAt || t.visibility === "hidden") continue;
+        rows.push([
+          this.button(
+            batch,
+            "batchSend",
+            label(t.title ?? t.titleFallback ?? t.id),
+            projectId,
+            t.id,
+          ),
+        ]);
+      }
+      if (!rows.length) question += "\n" + this.tr("Нет доступных чатов.");
+      pages("batchChats", chats.length > size, projectId);
+    } else {
+      const recent = this.bindings()
+        .filter((item) => visible(item.projectId, item.folderId))
+        .sort((a, b) => b.topicId - a.topicId);
+      const last = this.s.get<string>("chat:last-project");
+      const project = b
+        ? projects.find((p) => p.id === b.projectId)
+        : (projects.find((p) => p.id === last) ??
+          projects.find((p) => p.id === recent[0]?.projectId) ??
+          projects[0]);
+      if (project) {
+        const name = label(project.name, 32);
+        const existing = b?.threadId
+          ? b
+          : recent.find((r) => r.projectId === project.id && r.threadId);
+        if (existing?.threadId) {
+          const t = await this.validThread(existing, existing.threadId).catch(
+            () => undefined,
+          );
+          if (t)
+            rows.push([
+              this.button(
+                batch,
+                "batchSend",
+                "💬 " +
+                  name +
+                  " · " +
+                  label(t.title ?? t.titleFallback ?? t.id, 30),
+                project.id,
+                t.id,
+              ),
+            ]);
+        }
+        if (!b?.threadId) {
+          rows.push([
+            this.button(
+              batch,
+              "batchNew",
+              this.tr("✚ Новый чат · ") + name,
+              project.id,
+            ),
+          ]);
+          rows.push([
+            this.button(
+              batch,
+              "batchChats",
+              this.tr("Чаты · ") + name,
+              project.id,
+            ),
+          ]);
+        }
+      }
+      if (b && !rows.length)
+        question = this.tr(
+          "Чат недоступен. Проверь привязку в BB или отмени пересылку.",
+        );
+      if (!b) {
+        rows.push([
+          this.button(batch, "batchProjects", this.tr("Другой проект")),
+        ]);
+        rows.push([
+          this.button(batch, "batchFind", this.tr("Выбрать существующий чат")),
+        ]);
+      }
+    }
+    this.batchCard(batch, question, rows, notice);
+  }
+  private async batchAction(batch: Batch, action: Action) {
+    if (action.kind === "batchCancel") {
+      this.s.del(batchKey(batch.topicId));
+      this.enqueue(
+        batch.topicId,
+        this.tr("Пересылка отменена."),
+        [],
+        fresh(),
+        false,
+        batch.card,
+      );
+      return;
+    }
+    if (action.kind !== "batchNew" && action.kind !== "batchSend")
+      return this.batchMenu(batch, action);
+    const projectId = action.arg!;
+    if (action.kind === "batchNew" && this.d.confirmNewChat?.()) {
+      const p = await this.d.sdk.projects.get({ projectId });
+      batch.confirm = projectId;
+      batch.revision = fresh();
+      this.batchCard(
+        batch,
+        p.name +
+          "\n" +
+          this.tr("Начать новый чат BB с этим сообщением? Ответь «да»."),
+        [[this.button(batch, "batchHome", this.tr("В начало"))]],
+      );
+      return;
+    }
+    return this.deliverBatch(
+      batch,
+      projectId,
+      action.kind === "batchSend" ? action.extra : undefined,
+    );
+  }
+  private async deliverBatch(
+    batch: Batch,
+    projectId: string,
+    threadId?: string,
+  ) {
+    const { topicId } = batch;
+    const current = this.binding(topicId);
+    const target: Binding = current ?? {
+      topicId,
+      projectId,
+      threadId: null,
+      ready: true,
+      revision: fresh(),
+      cursor: 0,
+    };
+    if (
+      target.projectId !== projectId ||
+      batch.overflow ||
+      (current?.threadId && current.threadId !== threadId)
+    )
+      return this.batchMenu(batch);
+    let cursor = 0;
+    let committed = false;
+    try {
+      const visible = await this.visibleTargets();
+      if (!visible(projectId, target.folderId))
+        return this.batchMenu(
+          batch,
+          undefined,
+          this.tr("Проект недоступен. Выбери другой."),
+        );
+      const project = await this.d.sdk.projects.get({ projectId });
+      if (project.id !== projectId || project.kind !== "standard")
+        throw Error("missing_project");
+      if (threadId) {
+        await this.validThread(target, threadId);
+        const pending = await this.d.sdk.threads.interactions.list({
+          threadId,
+          signal: this.d.signal,
+        });
+        if (pending.some((i) => i.status === "pending"))
+          return this.batchMenu(
+            batch,
+            undefined,
+            this.tr("Сначала ответь на вопрос в чате BB. Подборка сохранена."),
+          );
+      }
+      const { text, files } = await prepareBatch(batch, projectId, this.d);
+      const spawn = threadId
+        ? undefined
+        : await this.spawnOptions(target, text);
+      if (threadId) {
+        await this.validThread(target, threadId);
+        const latest = await this.d.sdk.threads.events.list({
+          threadId,
+          order: "desc",
+          limit: "1",
+          signal: this.d.signal,
+        });
+        cursor = latest[0]?.seq ?? 0;
+      }
+      if (
+        files.length &&
+        !(await this.visibleTargets())(projectId, target.folderId)
+      )
+        return this.batchMenu(
+          batch,
+          undefined,
+          this.tr("Проект недоступен. Выбери другой."),
+        );
+      this.d.signal.throwIfAborted();
+      if (
+        this.currentBatch(topicId)?.revision !== batch.revision ||
+        this.binding(topicId)?.revision !== current?.revision
+      )
+        throw Error("binding_changed");
+      // Consume before the only non-idempotent call. A timeout or restart must never replay it.
+      this.s.del(batchKey(topicId));
+      committed = true;
+      const input = [
+        { type: "text" as const, text: spawn?.prompt ?? text, mentions: [] },
+        ...files.map((f) =>
+          f.type === "localImage"
+            ? {
+                type: "localImage" as const,
+                path: f.path,
+                sourceProjectId: f.sourceProjectId,
+              }
+            : { ...f, type: "localFile" as const },
+        ),
+      ];
+      if (threadId) {
+        await this.d.sdk.threads.send({ threadId, mode: "auto", input });
+      } else {
+        const { prompt, ...args } = spawn!;
+        threadId = (await this.d.sdk.threads.spawn({ ...args, input })).id;
+      }
+      // A thread already connected elsewhere keeps its original topic and observer.
+      const linked = this.bindings().find((b) => b.threadId === threadId);
+      if (!linked && this.binding(topicId)?.revision === current?.revision) {
+        this.save({
+          ...target,
+          threadId,
+          ready: false,
+          cursor,
+          revision: fresh(),
+        });
+        this.s.del("chat:draft:" + topicId);
+      }
+      this.s.put("chat:last-project", projectId);
+      const keys = [[this.link(threadId)]];
+      const elsewhere = linked && linked.topicId !== topicId;
+      const bot = this.d.botName?.();
+      if (elsewhere && bot && linked.topicId)
+        keys.unshift([
+          {
+            text: this.tr("Открыть тему с ответом"),
+            url: `https://t.me/${bot}/${linked.topicId}`,
+          },
+        ]);
+      this.enqueue(
+        topicId,
+        project.name +
+          " · " +
+          (elsewhere
+            ? this.tr("Отправлено. Ответ придёт в уже подключённую тему.")
+            : this.tr("Отправлено. Ответ придёт сюда.")),
+        keys,
+        fresh(),
+        false,
+        batch.card,
+      );
+    } catch {
+      if (committed) {
+        this.enqueue(
+          topicId,
+          this.tr("Отправка не подтверждена. Проверь чат в BB перед повтором."),
+          [],
+          fresh(),
+          false,
+          batch.card,
+        );
+      } else {
+        await this.batchMenu(
+          batch,
+          undefined,
+          this.tr(
+            "Не удалось подготовить отправку. Подборка сохранена. Попробуй ещё раз или выбери другой чат.",
+          ),
+        );
+      }
+    }
+  }
   async handle(input: ChatInput) {
     const a = input.callback?.startsWith("bb:")
       ? this.s.get<Action>("chat:button:" + input.callback.slice(3))
@@ -971,10 +1456,56 @@ export class ChatBridge {
     return this.handleInput(input);
   }
   private async handleInput(input: ChatInput) {
-    let b = this.binding(input.topicId);
+    const { topicId, ownerId } = input;
+    if (ownerId !== this.d.owner() || input.chatId !== ownerId)
+      throw Error("foreign_identity");
+    const reserved = ["sms", "navigation"].some(
+      (key) => this.s.get<Topic>("topic:" + key)?.threadId === topicId,
+    );
+    const batch = this.currentBatch(topicId);
+    if (input.topicCreated && !reserved) {
+      if (!batch && input.topicCreated === "manual")
+        this.s.put(welcomeKey(topicId), {
+          topicId,
+          ownerId,
+          due: Date.now() + 1800,
+        });
+      return;
+    }
+    this.s.del(welcomeKey(topicId));
+    let b = this.binding(topicId);
+    if (
+      !batch &&
+      !input.forwarded &&
+      !input.attachment &&
+      input.text?.trim() === "/cancel"
+    ) {
+      this.enqueue(topicId, this.tr("Нет сообщений для отмены."));
+      return;
+    }
     if (input.callback) {
       const id = input.callback.replace(/^bb:/, "");
       const a = this.s.get<Action>("chat:button:" + id);
+      if (a?.kind.startsWith("batch")) {
+        if (
+          !batch ||
+          reserved ||
+          a.topicId !== topicId ||
+          a.used ||
+          a.expires < Date.now() ||
+          a.revision !== batch.revision
+        ) {
+          this.enqueue(
+            topicId,
+            this.tr(
+              "Эта кнопка больше не действует. Проверь последнюю карточку или открой /menu.",
+            ),
+          );
+          return;
+        }
+        this.s.put("chat:button:" + id, { ...a, used: true });
+        return this.batchAction(batch, a);
+      }
       if (
         !a ||
         a.used ||
@@ -985,6 +1516,8 @@ export class ChatBridge {
         this.enqueue(input.topicId, this.tr("Кнопка устарела. Открой /menu."));
         return;
       }
+      if (batch && !["stop", "resolve"].includes(a.kind))
+        return this.batchMenu(batch);
       this.s.put("chat:button:" + id, { ...a, used: true });
       if (a.kind === "project") {
         await this.d.sdk.projects.get({ projectId: a.arg! });
@@ -1019,6 +1552,7 @@ export class ChatBridge {
           cursor: 0,
         };
         this.save(bound);
+        this.s.put("chat:last-project", bound.projectId);
         await this.menu(bound);
         return;
       }
@@ -1032,6 +1566,67 @@ export class ChatBridge {
     let text = input.text?.trim() ?? "";
     const [raw, ...args] = text.split(/\s+/);
     const cmd = raw?.split("@")[0].toLowerCase();
+    const payload = Boolean(
+      input.forwarded ||
+      input.attachment ||
+      input.voice ||
+      !text.startsWith("/"),
+    );
+    if (
+      !reserved &&
+      batch &&
+      !payload &&
+      !["/cancel", "/stop", "/history"].includes(cmd)
+    )
+      return this.batchMenu(batch);
+    if (!reserved && batch && !payload && cmd === "/cancel")
+      return this.batchAction(batch, {
+        kind: "batchCancel",
+        topicId,
+        revision: batch.revision,
+        expires: batch.expires,
+      });
+    if (
+      !reserved &&
+      batch?.confirm &&
+      !input.forwarded &&
+      !input.attachment &&
+      !input.voice &&
+      /^(да|ок|ok|yes|go|давай)[.!]?$/i.test(text)
+    )
+      return this.deliverBatch(batch, batch.confirm);
+    const answering =
+      b?.threadId &&
+      input.replyTo &&
+      !input.forwarded &&
+      !input.attachment &&
+      this.s.get("chat:question:" + topicId + ":" + input.replyTo);
+    if (
+      !reserved &&
+      !answering &&
+      payload &&
+      (input.forwarded || input.attachment || batch || !b)
+    ) {
+      // Merge the owner's pending first instruction with the following screenshot.
+      // Moving it atomically also prevents a later «yes» from replaying it.
+      const key = "chat:draft:" + topicId;
+      const draft =
+        !batch && b?.ready && !b.threadId && this.d.confirmNewChat?.()
+          ? this.s.get<string>(key)
+          : undefined;
+      this.s.atomic(() => {
+        collect(this.s, input, batch, draft);
+        if (draft) this.s.del(key);
+      });
+      return;
+    }
+    if (reserved && payload) {
+      this.enqueue(
+        topicId,
+        this.tr("В этой служебной теме пересылка недоступна."),
+      );
+      return;
+    }
     if (["/start", "/help", "/menu", "/status"].includes(cmd)) {
       if (b) await this.menu(b);
       else await this.projects(input.topicId);
@@ -1121,9 +1716,7 @@ export class ChatBridge {
     if (!text) {
       this.enqueue(
         input.topicId,
-        this.tr(
-          "Отправь текст или голосовое сообщение. Вложения пока открывай в BB.",
-        ),
+        this.tr("Отправь текст, голосовое сообщение, фото или файл."),
       );
       return;
     }
@@ -1171,46 +1764,21 @@ export class ChatBridge {
         const draft = this.s.get<string>(draftKey);
         if (!(draft && /^(да|ок|ok|yes|go|давай)[.!]?$/i.test(text.trim()))) {
           this.s.put(draftKey, text);
-          this.enqueue(input.topicId, this.tr("Начать новый чат BB с этим сообщением? Ответь «да»."));
+          this.enqueue(
+            input.topicId,
+            this.tr("Начать новый чат BB с этим сообщением? Ответь «да»."),
+          );
           return;
         }
         this.s.del(draftKey);
         text = draft;
       }
-      const environment = await this.environment(b);
-      let prompt = text;
-      if (b.profileId) {
-        const target = await this.profileTarget(b);
-        if (JSON.stringify(target) !== JSON.stringify(b.profileTarget))
-          throw Error("profile_target_changed");
-        const selection = await this.d.sdk.plugins.callRpc({
-          pluginId: "cli-agents",
-          method: "select",
-          input: {
-            ...target,
-            projectId: b.projectId,
-            providerId: b.providerId!,
-            agentId: b.profileId,
-          },
-          outputSchema: z.object({
-            token: z.string().uuid(),
-            label: z.string(),
-          }),
-        });
-        prompt = "[cli-agents-selection:" + selection.token + "]\n" + text;
-      }
-      const t = await this.d.sdk.threads.spawn({
-        projectId: b.projectId,
-        environment,
-        prompt,
-        title: label(text, 85),
-        visibility: "visible",
-        ...(b.providerId ? { providerId: b.providerId } : {}),
-        ...(b.model ? { model: b.model } : {}),
-      });
+      const args = await this.spawnOptions(b, text);
+      const t = await this.d.sdk.threads.spawn(args);
       b = { ...b, threadId: t.id, cursor: 0, ready: false };
       this.save(b);
     }
+    this.s.put("chat:last-project", b.projectId);
     this.enqueue(
       input.topicId,
       this.tr(
@@ -1219,6 +1787,39 @@ export class ChatBridge {
       [[this.link(b.threadId!)]],
       "accepted:" + input.updateId,
     );
+  }
+  private async spawnOptions(b: Binding, text: string) {
+    const environment = await this.environment(b);
+    let prompt = text;
+    if (b.profileId) {
+      const target = await this.profileTarget(b);
+      if (JSON.stringify(target) !== JSON.stringify(b.profileTarget))
+        throw Error("profile_target_changed");
+      const selection = await this.d.sdk.plugins.callRpc({
+        pluginId: "cli-agents",
+        method: "select",
+        input: {
+          ...target,
+          projectId: b.projectId,
+          providerId: b.providerId!,
+          agentId: b.profileId,
+        },
+        outputSchema: z.object({
+          token: z.string().uuid(),
+          label: z.string(),
+        }),
+      });
+      prompt = "[cli-agents-selection:" + selection.token + "]\n" + text;
+    }
+    return {
+      projectId: b.projectId,
+      environment,
+      prompt,
+      title: label(text, 85),
+      visibility: "visible" as const,
+      ...(b.providerId ? { providerId: b.providerId } : {}),
+      ...(b.model ? { model: b.model } : {}),
+    };
   }
   private async action(b: Binding, a: Action) {
     switch (a.kind) {
@@ -1748,7 +2349,12 @@ export class ChatBridge {
         // The «typing» sign while the chat works, renewed every few seconds (Telegram shows it for five).
         if (t.status === "active" && Date.now() - (b.typedAt ?? 0) > 4500) {
           b.typedAt = Date.now();
-          void this.d.tg("sendChatAction", { message_thread_id: b.topicId || undefined, action: "typing" }).catch(() => {});
+          void this.d
+            .tg("sendChatAction", {
+              message_thread_id: b.topicId || undefined,
+              action: "typing",
+            })
+            .catch(() => {});
         }
         const status = pending.some((i) => i.status === "pending")
           ? this.tr("нужен ответ")
@@ -1795,6 +2401,18 @@ export class ChatBridge {
       .sort((a, b) => a.value.at - b.value.at)) {
       if (this.disposed || this.d.signal.aborted || count >= 8) break;
       if (o.sentId || o.retryAt > Date.now()) continue;
+      if (o.batch) {
+        const batch = this.currentBatch(o.topicId);
+        if (
+          !batch ||
+          batch.revision !== o.batch.revision ||
+          batch.ownerId !== o.batch.ownerId
+        ) {
+          this.s.put(key, { ...o, sentId: -1, text: "", keys: undefined });
+          continue;
+        }
+        o.editId ??= batch.card;
+      }
       if (o.revision && this.binding(o.topicId)?.revision !== o.revision) {
         this.s.put(key, { ...o, sentId: -1, text: "", keys: undefined });
         continue;
@@ -1859,6 +2477,11 @@ export class ChatBridge {
           this.s.put(partKey, last);
         }
         this.s.put(key, { ...o, sentId: last, text: "", keys: undefined });
+        if (o.batch) {
+          const batch = this.currentBatch(o.topicId);
+          if (batch?.id === o.batch.id)
+            this.s.put(batchKey(o.topicId), { ...batch, card: last });
+        }
         if (key.startsWith("chat:out:progress:") && o.revision)
           this.s.put("chat:progress:" + o.topicId + ":" + o.revision, last);
         const question = this.s.get(
