@@ -111,7 +111,6 @@ function fixture() {
       signal: new AbortController().signal,
       owner: () => owner,
       rich: () => false,
-      botName: () => "demo_bot",
       baseUrl: "https://bb.example",
       confirmNewChat: () => confirm,
       hiddenTargets: async () => hidden,
@@ -210,7 +209,7 @@ test("one picker across a restart, updated comment, one ordered request with act
   assert.equal(f.writes[1].threadId, thread.id);
 });
 
-test("a connected chat receives the batch once without moving its observer", async () => {
+test("choosing an existing chat moves replies to the forwarding topic without replaying input", async () => {
   const f = fixture();
   const saved = {
     topicId: 101,
@@ -226,11 +225,24 @@ test("a connected chat receives the batch once without moving its observer", asy
   await f.choose(/Design/);
   assert.equal(f.writes.length, 1);
   assert.equal(f.writes[0].threadId, thread.id);
-  assert.deepEqual(f.bridge.bindings(), [saved]);
-  assert.equal(
-    f.cards.at(-1).reply_markup.inline_keyboard[0][0].url,
-    "https://t.me/demo_bot/101",
+  assert.equal(f.bridge.bindings().length, 1);
+  const moved = f.bridge.bindings()[0];
+  assert.equal(moved.threadId, thread.id);
+  assert.equal(moved.topicId, 700);
+  assert.notEqual(moved.revision, saved.revision);
+  assert.match(f.cards.at(-1).text, /Ответ придёт сюда/);
+  assert.doesNotMatch(JSON.stringify(f.cards.at(-1)), /t\.me/);
+  f.sdk.threads.events.list = async ({ afterSeq }: any) =>
+    answerEvents(6).filter((e) => e.seq > Number(afterSeq));
+  await f.bridge.observe();
+  await f.bridge.flush();
+  assert.deepEqual(
+    f.cards.filter((x) => x.text === "Result").map((x) => x.message_thread_id),
+    [700],
   );
+  await f.send({ text: "Next" });
+  assert.equal(f.writes[1].threadId, thread.id);
+  assert.equal(f.writes.length, 2);
 });
 
 test("pick a previously unconnected chat and continue the same conversation", async () => {
@@ -636,4 +648,240 @@ test("the pending first instruction and screenshot travel together after yes", a
   assert.match(f.writes[0].input[0].text, /Review this screenshot.*Screen A/s);
   assert.equal(f.writes[0].input[1].type, "localImage");
   assert.ok(!f.data.has("chat:draft:700"));
+});
+
+function answerEvents(seq: number) {
+  const scope = { kind: "turn", turnId: "turn" };
+  return [
+    {
+      type: "item/completed",
+      seq,
+      scope,
+      data: { item: { type: "agentMessage", text: "Result" } },
+    },
+    {
+      type: "turn/completed",
+      seq: seq + 1,
+      scope,
+      data: { status: "completed" },
+    },
+  ];
+}
+
+function earlierForward() {
+  const f = fixture();
+  const prior = {
+    topicId: 101,
+    threadId: thread.id,
+    projectId: project.id,
+    revision: "prev",
+    ready: false,
+    cursor: 9,
+    providerId: "agent",
+    model: "preferred",
+    status: "idle",
+    progressId: 10,
+  };
+  f.data.set("chat:binding:101", prior);
+  const at = Date.now();
+  f.data.set("chat:button:earlier", {
+    topicId: 700,
+    kind: "batchSend",
+    arg: project.id,
+    extra: thread.id,
+    expires: at + 86400000,
+    used: true,
+  });
+  const input = f.input({ callback: "bb:earlier" });
+  f.data.set("chat:in:1", { state: "done", at, input });
+  f.sdk.threads.events.list = async ({ order, afterSeq, types }: any) => {
+    if (order === "desc") {
+      assert.deepEqual(types, ["client/turn/requested"]);
+      return [{ seq: 7, createdAt: at - 10 }];
+    }
+    return answerEvents(8).filter((e) => e.seq > Number(afterSeq));
+  };
+  return f;
+}
+
+test("recover a confirmed old forward, repair its card and route one existing response without another BB request", async () => {
+  const f = earlierForward();
+  f.data.set("chat:out:event:prev:9", {
+    topicId: 101,
+    revision: "prev",
+    text: "stale",
+    at: 1,
+    retryAt: 0,
+  });
+  assert.equal(await f.bridge.resumeForward(700, thread.id, 7), true);
+  assert.equal(await f.bridge.resumeForward(700, thread.id, 7), false);
+  f.restart();
+  await f.bridge.observe();
+  await f.bridge.flush();
+  await f.bridge.observe();
+  await f.bridge.flush();
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.bridge.bindings().length, 1);
+  const b = f.bridge.bindings()[0];
+  assert.equal(b.topicId, 700);
+  assert.equal(b.threadId, thread.id);
+  assert.equal(b.model, "preferred");
+  assert.equal(b.cursor, 9);
+  assert.equal(f.cards.filter((c) => c.text === "Result").length, 1);
+  assert.ok(f.cards.every((c) => c.message_thread_id === 700));
+  assert.equal(f.cards[0].method, "editMessageText");
+  assert.equal(f.cards[0].message_id, 1);
+  assert.match(f.cards[0].text, /Чат подключён здесь/);
+});
+
+test("reject a wrong request, topic, owner, expired action or occupied destination without moving anything", async () => {
+  const f = earlierForward();
+  const before = f.bridge.bindings();
+  await assert.rejects(f.bridge.resumeForward(700, thread.id, 4));
+  await assert.rejects(f.bridge.resumeForward(800, thread.id, 7));
+  f.data.get("chat:in:1").input.ownerId = 777;
+  await assert.rejects(f.bridge.resumeForward(700, thread.id, 7));
+  f.data.get("chat:in:1").input.ownerId = owner;
+  f.data.get("chat:button:earlier").expires = 1;
+  await assert.rejects(f.bridge.resumeForward(700, thread.id, 7));
+  f.data.get("chat:button:earlier").expires = Date.now() + 10000;
+  assert.deepEqual(f.bridge.bindings(), before);
+  f.data.set("chat:binding:700", {
+    ...before[0],
+    topicId: 700,
+    threadId: "other",
+  });
+  await assert.rejects(f.bridge.resumeForward(700, thread.id, 7));
+  assert.equal(f.data.get("chat:binding:700").threadId, "other");
+  assert.equal(f.writes.length + f.cards.length, 0);
+});
+
+test("an unfinished batch in the original topic prevents a silent move", async () => {
+  const f = earlierForward();
+  f.sdk.threads.events.list = async () => [{ seq: 10 }];
+  await f.send(album[2], 101);
+  const original = f.bridge.bindings();
+  await f.send(album[1], 700);
+  await f.send({ text: "/menu" }, 700);
+  await f.choose(/Design/);
+  assert.deepEqual(f.bridge.bindings(), original);
+  assert.equal(f.writes.length, 0);
+  assert.ok(f.data.has("chat:batch:700"));
+  assert.ok(f.data.has("chat:batch:101"));
+});
+
+test(
+  "the resume-forward CLI uses the owner's recorded selection and only delivers the reply",
+  { timeout: 9500 },
+  async (t) => {
+    const prior = earlierForward();
+    const posts: any[] = [];
+    t.mock.method(
+      globalThis,
+      "fetch",
+      async (url: string, opts: RequestInit) => {
+        const body = JSON.parse(String(opts.body));
+        posts.push({ ...body, method: url.split("/").pop() });
+        return Response.json({
+          ok: true,
+          result: { message_id: body.message_id ?? 101 },
+        });
+      },
+    );
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "telegram-projects",
+      settings: {
+        enabled: true,
+        chatEnabled: true,
+        hideWithFolders: false,
+        botToken: "fake",
+        appUrl: "https://bb.example",
+        richReplies: false,
+      },
+      sdk: prior.sdk,
+    });
+    await plugin(bb);
+    const db = bb.storage.database();
+    prior.data.set("owner:id", owner);
+    prior.data.get("chat:binding:101").status = "готов к сообщению";
+    for (const [k, v] of prior.data)
+      db.prepare("INSERT INTO state VALUES (?,?)").run(k, JSON.stringify(v));
+    const service = harness.behavior.runService("telegram-chat");
+    try {
+      await delay(50);
+      const command = ["resume-forward", "700", thread.id, "7"];
+      const first = await harness.behavior.runCli(command);
+      assert.equal(first.exitCode, 0);
+      assert.match(first.stdout, /Replies moved/);
+      const second = await harness.behavior.runCli(command);
+      assert.match(second.stdout, /Already connected/);
+      for (let i = 0; i < 300 && !posts.some((c) => c.text === "Result"); i++)
+        await delay(20);
+      const edit = posts.find(
+        (p) => p.method === "editMessageText" && p.message_id === 1,
+      );
+      assert.equal(edit.message_thread_id, 700);
+      assert.deepEqual(
+        posts
+          .filter((p) => p.text === "Result")
+          .map((p) => p.message_thread_id),
+        [700],
+      );
+      assert.deepEqual(prior.writes, []);
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await harness.lifecycle.dispose();
+    }
+  },
+);
+
+test("do not offer or inherit a hidden source section, including when it changes during upload", async () => {
+  const f = earlierForward();
+  f.data.get("chat:binding:101").folderId = "private";
+  f.hidden.add("f:private");
+  f.sdk.threads.events.list = async () => [{ seq: 10 }];
+  await f.send(album[2]);
+  await f.send({ text: "/menu" });
+  await f.choose(/Чаты ·/);
+  assert.doesNotMatch(JSON.stringify(f.cards.at(-1)), /Design/);
+  f.hidden.clear();
+  await f.choose(/В начало/);
+  f.hidden.add("f:private");
+  await f.choose(/Design/);
+  assert.equal(f.writes.length + f.uploads.length, 0);
+  f.hidden.clear();
+  await f.send({ text: "/menu" });
+  f.sdk.projects.attachments.upload = async (a: any) => {
+    f.hidden.add("f:private");
+    return uploaded(a);
+  };
+  await f.choose(/Design/);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.bridge.bindings()[0].topicId, 101);
+  assert.ok(f.data.has("chat:batch:700"));
+});
+
+test("recovery stays spent after a later move to a different topic", async () => {
+  const f = earlierForward();
+  await f.bridge.resumeForward(700, thread.id, 7);
+  await f.bridge.observe();
+  await f.bridge.flush();
+  const binding = f.bridge.bindings()[0];
+  f.data.delete("chat:binding:700");
+  f.data.set("chat:binding:800", {
+    ...binding,
+    topicId: 800,
+    revision: "later",
+  });
+  f.restart();
+  await assert.rejects(
+    f.bridge.resumeForward(700, thread.id, 7),
+    /selection_missing/,
+  );
+  await f.bridge.observe();
+  await f.bridge.flush();
+  assert.equal(f.bridge.bindings()[0].topicId, 800);
+  assert.equal(f.cards.filter((c) => c.text === "Result").length, 1);
 });

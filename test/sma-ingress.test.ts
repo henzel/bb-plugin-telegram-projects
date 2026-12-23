@@ -163,7 +163,7 @@ test("[sma:m_tg_paired] after pairing the words of that chat go to the conversat
     assert.deepEqual(host.store.keys("chat:in:"), ["chat:in:2"]);
     assert.deepEqual([row()!.input.ownerId, row()!.input.chatId], [55, 55]);
     const to = (chat: number) => tg.sent().filter((b) => b.chat_id === chat).map((b) => b.text);
-    assert.deepEqual(to(55), ["✅ Бот привязан к BB. Темы проектов появятся в этом чате в течение минуты.", "Сообщений — 1, вложений — 0\n\nКуда отправить? Можно дописать комментарий здесь."]);
+    assert.deepEqual(to(55), ["✅ Бот привязан к BB. Темы проектов появятся в этом чате в течение минуты.", "Сообщений — 1, вложений — 0\n\nКуда отправить? Ответ и продолжение чата будут в этой теме. Можно дописать комментарий."]);
     assert.deepEqual(host.store.keys("chat:batch:"), ["chat:batch:0"]);
     const batch = host.store.get<{ ownerId: number; parts: { text: string }[] }>("chat:batch:0");
     assert.equal(batch?.ownerId, 55);

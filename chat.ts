@@ -84,6 +84,7 @@ type Action = {
   extra?: string;
   expires: number;
   used?: boolean;
+  routed?: boolean;
 };
 type Inbox = {
   input: ChatInput;
@@ -169,7 +170,6 @@ export class ChatBridge {
       rich: () => boolean;
       /** A new chat starts only after the owner's whole «да» to its first message. */
       confirmNewChat?: () => boolean;
-      botName?: () => string;
       hiddenTargets?: () => Promise<Set<string>>;
       download?: (file: Attachment) => Promise<Uint8Array>;
       transcribe?: (v: NonNullable<ChatInput["voice"]>) => Promise<string>;
@@ -1119,7 +1119,9 @@ export class ChatBridge {
       if (row.length) rows.push(row);
       rows.push([this.button(batch, "batchHome", this.tr("В начало"))]);
     };
-    let question = this.tr("Куда отправить? Можно дописать комментарий здесь.");
+    let question = this.tr(
+      "Куда отправить? Ответ и продолжение чата будут в этой теме. Можно дописать комментарий.",
+    );
     if (action?.kind === "batchProjects" || action?.kind === "batchFind") {
       const find = action.kind === "batchFind";
       question = find
@@ -1152,9 +1154,22 @@ export class ChatBridge {
         signal: this.d.signal,
       });
       question =
-        label(project.name) + " · " + this.tr("Выбери чат для отправки");
+        label(project.name) +
+        " · " +
+        this.tr("Выбери чат. Ответы придут сюда.");
+      const unavailable = new Set(
+        this.bindings()
+          .filter((b) => !visible(b.projectId, b.folderId))
+          .map((b) => b.threadId),
+      );
       for (const t of chats.slice(0, size)) {
-        if (t.archivedAt || t.deletedAt || t.visibility === "hidden") continue;
+        if (
+          t.archivedAt ||
+          t.deletedAt ||
+          t.visibility === "hidden" ||
+          unavailable.has(t.id)
+        )
+          continue;
         rows.push([
           this.button(
             batch,
@@ -1269,6 +1284,119 @@ export class ChatBridge {
       action.kind === "batchSend" ? action.extra : undefined,
     );
   }
+  // Only an explicit selection moves a conversation. Invalidate the old revision
+  // together with the move so its queued status, questions and replies go stale.
+  private connectHere(target: Binding, threadId: string, cursor: number) {
+    const source = this.bindings().find(
+      (b) => b.threadId === threadId && b.topicId !== target.topicId,
+    );
+    if (
+      source &&
+      (source.projectId !== target.projectId ||
+        this.lanes.has(source.topicId) ||
+        this.currentBatch(source.topicId))
+    )
+      throw Error("source_busy");
+    const next: Binding = {
+      ...target,
+      threadId,
+      cursor,
+      revision: fresh(),
+      ready: false,
+      activity: undefined,
+      status: undefined,
+      progressId: undefined,
+      progressText: undefined,
+      lastProgress: undefined,
+      typedAt: undefined,
+    };
+    if (source) this.s.del("chat:binding:" + source.topicId);
+    this.save(next);
+    this.s.del("chat:draft:" + target.topicId);
+    return next;
+  }
+
+  // Repair a receipt from 0.12.1. Require the paired owner's recorded selection
+  // and the exact latest BB request. Never resend its prompt or files.
+  async resumeForward(topicId: number, threadId: string, seq: number) {
+    const owner = this.d.owner();
+    const source = this.bindings().find((b) => b.threadId === threadId);
+    if (
+      !source ||
+      !owner ||
+      !Number.isSafeInteger(topicId) ||
+      topicId <= 0 ||
+      !Number.isSafeInteger(seq) ||
+      seq <= 0
+    )
+      throw Error("invalid_forward");
+    if (source.topicId === topicId) return false;
+    const selected = this.s
+      .list<Inbox>("chat:in:")
+      .map((row) => row.value)
+      .filter(
+        ({ input, state }) =>
+          input.topicId === topicId &&
+          state === "done" &&
+          input.ownerId === owner &&
+          input.chatId === owner &&
+          input.callback?.startsWith("bb:"),
+      )
+      .sort((a, b) => b.at - a.at)[0];
+    const actionKey = "chat:button:" + selected?.input.callback?.slice(3);
+    const action = this.s.get<Action>(actionKey);
+    if (
+      !selected ||
+      !action?.used ||
+      action.routed ||
+      action.kind !== "batchSend" ||
+      action.topicId !== topicId ||
+      action.arg !== source.projectId ||
+      action.extra !== threadId ||
+      action.expires <= Date.now()
+    )
+      throw Error("selection_missing");
+    await this.validThread(source, threadId);
+    const visible = await this.visibleTargets();
+    const [request] = await this.d.sdk.threads.events.list({
+      threadId,
+      types: ["client/turn/requested"],
+      order: "desc",
+      limit: 1,
+      signal: this.d.signal,
+    });
+    const target = this.binding(topicId);
+    if (
+      !request ||
+      request.seq !== seq ||
+      Math.abs(request.createdAt - selected.at) > 60_000 ||
+      !visible(source.projectId, source.folderId) ||
+      this.lanes.has(topicId) ||
+      this.currentBatch(topicId) ||
+      this.d.owner() !== owner ||
+      this.binding(source.topicId)?.revision !== source.revision ||
+      target?.threadId ||
+      (target && target.projectId !== source.projectId) ||
+      ["sms", "navigation"].some(
+        (k) => this.s.get<Topic>("topic:" + k)?.threadId === topicId,
+      )
+    )
+      throw Error("selection_changed");
+    this.s.atomic(() => {
+      const connected = this.connectHere({ ...source, topicId }, threadId, seq);
+      this.s.put(actionKey, { ...action, routed: true });
+      this.enqueue(
+        topicId,
+        this.tr("Чат подключён здесь. Ответы придут в эту тему."),
+        [[this.link(threadId)]],
+        "event:" + connected.revision + ":receipt",
+        false,
+        selected.input.messageId,
+      );
+    });
+    this.d.wake?.();
+    return true;
+  }
   private async deliverBatch(
     batch: Batch,
     projectId: string,
@@ -1293,8 +1421,19 @@ export class ChatBridge {
     let cursor = 0;
     let committed = false;
     try {
-      const visible = await this.visibleTargets();
-      if (!visible(projectId, target.folderId))
+      const prior = threadId
+        ? this.bindings().find((b) => b.threadId === threadId)
+        : undefined;
+      const available = async () => {
+        const visible = await this.visibleTargets();
+        return (
+          visible(projectId, target.folderId) &&
+          (!prior ||
+            (prior.projectId === projectId &&
+              visible(projectId, prior.folderId)))
+        );
+      };
+      if (!(await available()))
         return this.batchMenu(
           batch,
           undefined,
@@ -1330,10 +1469,7 @@ export class ChatBridge {
         });
         cursor = latest[0]?.seq ?? 0;
       }
-      if (
-        files.length &&
-        !(await this.visibleTargets())(projectId, target.folderId)
-      )
+      if ((threadId || files.length) && !(await available()))
         return this.batchMenu(
           batch,
           undefined,
@@ -1342,11 +1478,22 @@ export class ChatBridge {
       this.d.signal.throwIfAborted();
       if (
         this.currentBatch(topicId)?.revision !== batch.revision ||
-        this.binding(topicId)?.revision !== current?.revision
+        this.binding(topicId)?.revision !== current?.revision ||
+        (threadId &&
+          this.bindings().find((b) => b.threadId === threadId)?.revision !==
+            prior?.revision)
       )
         throw Error("binding_changed");
       // Consume before the only non-idempotent call. A timeout or restart must never replay it.
-      this.s.del(batchKey(topicId));
+      this.s.atomic(() => {
+        if (threadId && !current?.threadId) {
+          // Keep the selected chat's settings when forwarding into an empty topic.
+          const destination =
+            prior && !current ? { ...prior, topicId } : target;
+          this.connectHere(destination, threadId, cursor);
+        }
+        this.s.del(batchKey(topicId));
+      });
       committed = true;
       const input = [
         { type: "text" as const, text: spawn?.prompt ?? text, mentions: [] },
@@ -1366,37 +1513,21 @@ export class ChatBridge {
         const { prompt, ...args } = spawn!;
         threadId = (await this.d.sdk.threads.spawn({ ...args, input })).id;
       }
-      // A thread already connected elsewhere keeps its original topic and observer.
-      const linked = this.bindings().find((b) => b.threadId === threadId);
-      if (!linked && this.binding(topicId)?.revision === current?.revision) {
+      if (spawn && this.binding(topicId)?.revision === current?.revision) {
         this.save({
           ...target,
           threadId,
           ready: false,
-          cursor,
+          cursor: 0,
           revision: fresh(),
         });
         this.s.del("chat:draft:" + topicId);
       }
       this.s.put("chat:last-project", projectId);
-      const keys = [[this.link(threadId)]];
-      const elsewhere = linked && linked.topicId !== topicId;
-      const bot = this.d.botName?.();
-      if (elsewhere && bot && linked.topicId)
-        keys.unshift([
-          {
-            text: this.tr("Открыть тему с ответом"),
-            url: `https://t.me/${bot}/${linked.topicId}`,
-          },
-        ]);
       this.enqueue(
         topicId,
-        project.name +
-          " · " +
-          (elsewhere
-            ? this.tr("Отправлено. Ответ придёт в уже подключённую тему.")
-            : this.tr("Отправлено. Ответ придёт сюда.")),
-        keys,
+        project.name + " · " + this.tr("Отправлено. Ответ придёт сюда."),
+        [[this.link(threadId)]],
         fresh(),
         false,
         batch.card,
@@ -1503,7 +1634,7 @@ export class ChatBridge {
           );
           return;
         }
-        this.s.put("chat:button:" + id, { ...a, used: true });
+        this.s.put("chat:button:" + id, { ...a, used: true, routed: true });
         return this.batchAction(batch, a);
       }
       if (
@@ -1900,6 +2031,7 @@ export class ChatBridge {
           threadId: selected.id,
         });
         if (
+          a.kind === "connectReport" &&
           this.bindings().some(
             (x) => x.topicId !== b.topicId && x.threadId === a.arg,
           )
@@ -1907,7 +2039,7 @@ export class ChatBridge {
           this.enqueue(
             b.topicId,
             this.tr(
-              "Этот чат уже подключён к другой теме. Сначала отключи его там.",
+              "Для переноса чата сюда выбери его через /chats и нажми «Подключиться».",
             ),
           );
           return;
@@ -1918,20 +2050,35 @@ export class ChatBridge {
           limit: "1",
           signal: this.d.signal,
         });
-        b = {
-          ...b,
-          profileId: undefined,
-          profileTarget: undefined,
-          providerId: selected.providerId,
-          model: defaults?.model,
-          threadId: a.arg!,
-          ready: false,
-          revision: fresh(),
-          cursor: latest[0]?.seq ?? 0,
-          status: undefined,
-          progressId: undefined,
-        };
-        this.save(b);
+        const visible = await this.visibleTargets();
+        const prior = this.bindings().find(
+          (source) => source.threadId === selected.id,
+        );
+        if (
+          !visible(b.projectId, b.folderId) ||
+          (prior && !visible(prior.projectId, prior.folderId))
+        ) {
+          this.enqueue(b.topicId, this.tr("Проект недоступен. Выбери другой."));
+          return;
+        }
+        if (
+          this.binding(b.topicId)?.revision !== b.revision ||
+          (a.kind === "connectReport" && prior && prior.topicId !== b.topicId)
+        )
+          throw Error("binding_changed");
+        this.s.atomic(() => {
+          b = this.connectHere(
+            {
+              ...b,
+              profileId: undefined,
+              profileTarget: undefined,
+              providerId: selected.providerId,
+              model: defaults?.model,
+            },
+            selected.id,
+            latest[0]?.seq ?? 0,
+          );
+        });
         return this.menu(b);
       }
       case "new":
@@ -2344,6 +2491,11 @@ export class ChatBridge {
           threadId: b.threadId,
           signal: this.d.signal,
         });
+        if (
+          this.s.get<Binding>("chat:binding:" + b.topicId)?.revision !==
+          b.revision
+        )
+          continue;
         for (const i of pending.filter((i) => i.status === "pending"))
           this.question(b, i);
         // The «typing» sign while the chat works, renewed every few seconds (Telegram shows it for five).

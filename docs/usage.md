@@ -37,10 +37,14 @@ This page describes the Telegram commands and options for project topics, BB cha
 With the built-in Telegram receiver, forward a group of messages to the paired bot. You can also send a screenshot or document directly. After a short pause one card shows the counts. Check them, add an optional instruction in the same topic and wait for the counts to refresh. A forwarded slash command is content. The bot never runs it as a menu command.
 
 - The shortcut with a chat title sends to that chat. **New chat** creates a conversation in the named project. **Another project** lists destinations for a new conversation. **Choose an existing chat** lets you browse projects and chats. Selecting a destination submits the entire batch. If new-chat confirmation is enabled, reply with a standalone `yes` or `да`.
-- A chat already connected elsewhere keeps its original topic. The receipt links to BB and, when available, the original Telegram topic. Otherwise the new topic is connected for replies. A bound topic keeps its project. A connected topic offers the current chat.
+- Choosing a chat in the picker moves replies and follow-up messages to the current topic. This also works when the previous Telegram topic was deleted. The receipt links to BB. The same move is available from `/chats` by selecting a chat and pressing Connect. Finish or cancel pending batches in the old topic first. A bound topic keeps its project. A connected topic offers the current chat.
 - The picker accepts up to 100 messages per topic for 24 hours after the last addition. Use `/menu` to reopen it, or `/cancel` to discard the batch. Plain messages to a connected chat with no pending batch still go directly to BB.
 - Photos use the largest Telegram size. Screenshots sent as documents keep their original bytes. Documents, video, animations and forwarded audio files use BB project attachments. Limit per download is 20,000,000 bytes. Voice notes are transcribed with the usual voice limits. Captions and filenames appear with the messages in order. Unsupported message types get a separate notice.
 - Uploads begin after selection. On preparation failure retry from the card. BB may retain already uploaded files in the chosen project even after cancellation. A lost acknowledgement after submission requires checking BB before resending. The plugin cannot replay messages discarded by older versions.
+
+### Recover a reply from version 0.12.1
+
+When an old receipt pointed to a deleted topic, the owner can run `bb telegram-projects resume-forward <topic-id> <thread-id> <request-seq>` on the BB server. Use the forwarding topic, the selected BB chat and the sequence number of its latest `client/turn/requested` event. Recovery requires the original owner selection within 24 hours and a matching request. It moves the reply, updates the receipt and leaves the original request untouched. If verification fails, open the chat in BB or reconnect manually via `/chats`.
 
 ## Command table
 
