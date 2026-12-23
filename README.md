@@ -1,5 +1,9 @@
 # Telegram Projects for BB
 
+This fork of [VKirill/Telegram Projects](https://github.com/VKirill/bb-plugin-telegram-projects) adds grouped forwarding with attachments and a destination picker.
+
+Для новой установки этой версии в BB используй `bb plugin install git:https://github.com/henzel/bb-plugin-telegram-projects.git@semver:^0.12.1`. При смене источника сначала сохрани данные и настройки бота. Удаление плагина стирает привязки и токен.
+
 Telegram Projects connects BB projects and conversations to a private Telegram bot. It creates a topic for each project, sends configured agent and Lane Pilot task events, and lets the owner continue BB threads with text or voice.
 
 ## Quick start
@@ -10,6 +14,12 @@ Telegram Projects connects BB projects and conversations to a private Telegram b
 4. Open a project topic and use `/menu` to start or connect a BB conversation.
 
 See [Usage](docs/usage.md) for the Telegram interaction guide, [Overview](docs/overview.md) for capabilities, and [Deployment](docs/deployment.md) for setup requirements.
+
+## Пересылка в личном чате с ботом
+
+Перешли сообщения вместе со скриншотами или файлами. Даже если Telegram открыл New Thread, дождись одной карточки «Куда отправить?». Проверь количество сообщений и вложений, при желании допиши поручение. Нажми кнопку нужного чата или выбери проект для нового. Обычная переписка в подключённом чате продолжает работать.
+
+Пока подборка не отправлена, `/menu` возвращает выбор и `/cancel` отменяет пересылку. [Подробности и ограничения](docs/usage.md#forwarding).
 
 ## Documentation
 

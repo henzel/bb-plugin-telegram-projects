@@ -2,13 +2,14 @@
 title: Use BB from Telegram
 type: component
 created: 2026-09-12
-updated: 2026-10-24
+updated: 2026-12-23
 status: active
 confidence: medium
 tags: [usage, telegram, chat]
 sources:
   - commands.ts
   - ingress.ts
+  - forwarding.ts
   - chat.ts
   - adapters.ts
   - companion/aivech/src/bot.ts
@@ -26,10 +27,20 @@ This page describes the Telegram commands and options for project topics, BB cha
 ## How it works
 
 1. Pair the Telegram account using the link or `/start <code>` shown in the plugin. Only private messages from the paired owner enter the chat flow. (ingress.ts:23-35)
-2. Open a project's topic and send `/menu`, or create a Telegram topic and send `/project` to bind it to a project. A topic creation update is converted to `/project`. (ingress.ts:36-47)
+2. Open a project's topic and send `/menu`, or create a Telegram topic and send `/project` to bind it to a project. A manually created empty topic offers the project menu after a short delay. Forwarding to a new topic opens the destination picker.
 3. Choose a new chat or an existing thread. ChatBridge stores a topic binding and keeps its project/thread IDs in plugin storage. (chat.ts:164-195)
 4. Send text, a supported callback, or voice/audio. Text is capped at 16,000 characters; voice is transcribed by BB before it is sent to the thread. (ingress.ts:49-69), (adapters.ts:176-226)
 5. Use `/history` for the last response, `/disconnect` to remove the binding, or `/stop` to stop the bound thread through its confirmation flow. These commands do not delete the BB thread. (commands.ts:12-71), (chat.ts:164-172)
+
+## Forwarding
+
+With the built-in Telegram receiver, forward a group of messages to the paired bot. You can also send a screenshot or document directly. After a short pause one card shows the counts. Check them, add an optional instruction in the same topic and wait for the counts to refresh. A forwarded slash command is content. The bot never runs it as a menu command.
+
+- The shortcut with a chat title sends to that chat. **New chat** creates a conversation in the named project. **Another project** lists destinations for a new conversation. **Choose an existing chat** lets you browse projects and chats. Selecting a destination submits the entire batch. If new-chat confirmation is enabled, reply with a standalone `yes` or `да`.
+- A chat already connected elsewhere keeps its original topic. The receipt links to BB and, when available, the original Telegram topic. Otherwise the new topic is connected for replies. A bound topic keeps its project. A connected topic offers the current chat.
+- The picker accepts up to 100 messages per topic for 24 hours after the last addition. Use `/menu` to reopen it, or `/cancel` to discard the batch. Plain messages to a connected chat with no pending batch still go directly to BB.
+- Photos use the largest Telegram size. Screenshots sent as documents keep their original bytes. Documents, video, animations and forwarded audio files use BB project attachments. Limit per download is 20,000,000 bytes. Voice notes are transcribed with the usual voice limits. Captions and filenames appear with the messages in order. Unsupported message types get a separate notice.
+- Uploads begin after selection. On preparation failure retry from the card. BB may retain already uploaded files in the chosen project even after cancellation. A lost acknowledgement after submission requires checking BB before resending. The plugin cannot replay messages discarded by older versions.
 
 ## Command table
 
@@ -37,7 +48,8 @@ The plugin menu and handlers share the `BOT_COMMANDS` table; the Telegram menu i
 
 | Command | Action |
 |---|---|
-| `/menu` | Show topic chat status and controls. |
+| `/menu` | Reopen the pending picker or show topic chat status and controls. |
+| `/cancel` | Cancel forwarding in this topic. |
 | `/project` | Bind a topic to a BB project. |
 | `/new` | Select a new BB conversation for this topic. |
 | `/chats` | Browse existing chats for the selected project. |

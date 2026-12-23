@@ -21,6 +21,14 @@ export const BOT_COMMANDS: BotCommand[] = [
       "Topic card: connected chat, server, agent, model, section and controls. /start, /help and /status do the same.",
   },
   {
+    command: "cancel",
+    group: "chat",
+    ru: "Отменить пересылку",
+    en: "Cancel forwarding",
+    hintRu: "Убрать собранные в этой теме сообщения и вложения до отправки в BB.",
+    hintEn: "Discard this topic’s pending messages and attachments before sending to BB.",
+  },
+  {
     command: "project",
     group: "topics",
     ru: "Привязать тему к проекту",

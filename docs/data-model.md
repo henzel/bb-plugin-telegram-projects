@@ -2,7 +2,7 @@
 title: Data model
 type: data-model
 created: 2026-10-24
-updated: 2026-10-24
+updated: 2026-12-23
 status: active
 confidence: medium
 tags: [data-model, sqlite, persistence]
@@ -10,6 +10,7 @@ sources:
   - server.ts
   - model.ts
   - chat.ts
+  - forwarding.ts
   - adapters.ts
   - companion/aivech/src/main.ts
 ---
@@ -62,6 +63,7 @@ Purpose: persistence for project/topic mappings, task snapshots and event queue 
 | Topic | BB project key/name, Telegram topic ID, creation flag, optional missing timestamp and intro message metadata. Display names are capped at 128 characters. | Topic reconciliation writes records; sync/status and chat binding read them. (model.ts:16-24), (model.ts:190-192), (model.ts:249-279), (chat.ts:173-193) |
 | Task snapshot | Lane Pilot task ID, run ID, title, status, attempt ID, blocked reason and run update time. | Lane Pilot reader maps RPC data; ingest compares/stores snapshots; notification formatting reads them. (model.ts:2-14), (adapters.ts:138-173), (model.ts:140-183) |
 | Event | Project/task identity, displayed title/tracker/status/kind/time, urgency and optional thread/summary/delivery data. | Ingest and thread-event handling enqueue events; delivery loop reads and marks them. (model.ts:25-47), (model.ts:140-183) |
+| Forwarding | `chat:batch:<topicId>` contains the owner, ordered messages, Telegram file references, captions, cached BB attachment metadata, revision, card ID and idle expiry. `chat:welcome:<topicId>` delays the empty manual topic menu. `chat:last-project` stores a shortcut. | The chat service removes pending data on cancellation, owner mismatch, expiry or just before the single thread mutation. File bytes only pass through memory to project storage. |
 | Chat binding | Topic/project/thread IDs, revision, ready flag, cursor and optional folder/host/provider/model/profile/progress values. | ChatBridge creates and updates bindings; chat menu and output processing read them. (chat.ts:46-64), (chat.ts:164-195) |
 | Button action | Topic and binding revision, action kind, optional arguments, expiry and used flag. | ChatBridge persists it before returning callback data; callback handling validates it. (chat.ts:66-74), (chat.ts:196-212) |
 | Pairing and event configuration | Owner and bot IDs, pairing code/time, event rules. | Pairing and settings RPC write them; ingress, sync and event delivery read them. (server.ts:335-359), (server.ts:341-352) |
@@ -72,7 +74,7 @@ Purpose: persistence for project/topic mappings, task snapshots and event queue 
 |---|---|---|---|
 | Chat inbox item | absent | `pending` | `ChatBridge.accept` stores a first-seen update. Duplicate update IDs are not inserted again. (chat.ts:307-318) |
 | Chat inbox item | `pending` | `claimed` | `tick` claims an item before handling it, with one active lane per topic and at most four lanes. (chat.ts:357-371) |
-| Chat inbox item | `claimed` | `done` | Handler completion stores a scrubbed input; recovered claimed items become done with text and voice removed. (chat.ts:339-355), (chat.ts:383-388) |
+| Chat inbox item | `claimed` | `done` | Handler completion stores a scrubbed input; recovered claimed items become done with text, voice and file references removed. (chat.ts:339-355), (chat.ts:383-388) |
 | Button action | `used` absent/false | `used: true` | A callback passes topic, revision and expiry validation; the action is marked used before dispatch. (chat.ts:973-988) |
 | Summary worker | `pending` | `done` | `advanceSummaries.finish` receives non-empty worker output and marks the summary done. (server.ts:704-727), (server.ts:760-767) |
 | Summary worker | `pending` | `failed` | Missing environment, worker failure, empty output, exception or timeout marks summary failed; full reply remains available. (server.ts:716-727), (server.ts:729-773) |

@@ -104,7 +104,7 @@ test("[sma:m_tg_draft_note] without the setting the first message starts the cha
   }
 });
 
-test("[sma:m_tg_non_text] a sticker is refused politely by the router, a photo or a file reaches the bridge without words and is refused there; nothing starts a chat", async () => {
+test("[sma:m_tg_non_text] stickers are refused, photos and documents wait with their captions for a destination", async () => {
   const sticker = { update_id: 1, message: { message_id: 10, from: { id: OWNER_ID }, chat: { id: OWNER_ID, type: "private" }, message_thread_id: 7, sticker: { file_id: "s" } } };
   assert.deepEqual(routeUpdate(sticker, OWNER_ID), { kind: "refuse", topicId: 7 });
   const location = { update_id: 2, message: { message_id: 11, from: { id: OWNER_ID }, chat: { id: OWNER_ID, type: "private" }, location: { latitude: 1, longitude: 2 } } };
@@ -120,13 +120,20 @@ test("[sma:m_tg_non_text] a sticker is refused politely by the router, a photo o
     for (const u of [photo, doc]) {
       const route = routeUpdate(u, OWNER_ID);
       assert.equal(route.kind, "chat");
-      assert.equal(route.kind === "chat" ? route.input.text : "x", undefined);
-      if (route.kind === "chat") await f.bridge.handle(route.input);
+      assert.equal(route.input.text, u === photo ? "вот" : undefined);
+      assert.equal(route.input.attachment?.fileId, u === photo ? "p" : "d");
+      await f.bridge.handle(route.input);
     }
     await f.bridge.flush();
     assert.deepEqual(f.calls, []);
-    const said = f.sent.filter((c) => c.method === "sendMessage").map((c) => c.text);
-    assert.deepEqual(said, ["Отправь текст или голосовое сообщение. Вложения пока открывай в BB.", "Отправь текст или голосовое сообщение. Вложения пока открывай в BB."]);
+    assert.deepEqual(f.sent, []);
+    await f.bridge.handle(f.input("/menu"));
+    await f.bridge.flush();
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent[0].message_thread_id, 100);
+    assert.match(f.sent[0].text, /Сообщений — 2, вложений — 2/);
+    assert.ok(f.sent[0].reply_markup.inline_keyboard.flat().some((k: any) => k.text.includes("Новый чат")));
+    assert.deepEqual(f.calls, []);
   } finally {
     f.cleanup();
   }

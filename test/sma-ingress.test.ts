@@ -147,7 +147,9 @@ test("[sma:m_tg_pair_code] the first private chat that sends /start with the liv
 
 test("[sma:m_tg_paired] after pairing the words of that chat go to the conversation (the chat bridge takes them in) and nobody else's do", async () => {
   await world(async (tg) => {
-    const host = await pluginHost({ chatEnabled: true });
+    const host = await pluginHost({ chatEnabled: true }, {
+      projects: { list: async () => [{ id: "proj_one", kind: "standard", name: "Проект" }] },
+    });
     const { code } = await host.rpc("pairing");
     const chat = svc(host, "telegram-chat");
     tg.script.push([update(1, 55, "/start " + code), update(2, 55, "собери мне сайт"), update(3, 66, "я чужой")]);
@@ -161,7 +163,11 @@ test("[sma:m_tg_paired] after pairing the words of that chat go to the conversat
     assert.deepEqual(host.store.keys("chat:in:"), ["chat:in:2"]);
     assert.deepEqual([row()!.input.ownerId, row()!.input.chatId], [55, 55]);
     const to = (chat: number) => tg.sent().filter((b) => b.chat_id === chat).map((b) => b.text);
-    assert.deepEqual(to(55), ["✅ Бот привязан к BB. Темы проектов появятся в этом чате в течение минуты.", "Сначала привяжи эту тему командой /project. В теме SMS сообщения не отправляются агенту."]);
+    assert.deepEqual(to(55), ["✅ Бот привязан к BB. Темы проектов появятся в этом чате в течение минуты.", "Сообщений — 1, вложений — 0\n\nКуда отправить? Можно дописать комментарий здесь."]);
+    assert.deepEqual(host.store.keys("chat:batch:"), ["chat:batch:0"]);
+    const batch = host.store.get<{ ownerId: number; parts: { text: string }[] }>("chat:batch:0");
+    assert.equal(batch?.ownerId, 55);
+    assert.deepEqual(batch?.parts.map(p => p.text), ["собери мне сайт"]);
     // The stranger got the one sentence and nothing from the conversation.
     assert.deepEqual(to(66), ["Этот бот работает только со своим владельцем."]);
   });

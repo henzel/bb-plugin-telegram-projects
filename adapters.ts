@@ -208,6 +208,52 @@ export function lanePhaseReader(rpc: LaneRpc) {
   };
 }
 
+export async function downloadTelegramFile(
+  token: TokenSource,
+  signal: AbortSignal,
+  fileId: string,
+  limit: number,
+  expectedSize: number,
+) {
+  if (expectedSize > limit) throw Error("file_too_large");
+  const file = await telegram(token, signal)("getFile", {
+    file_id: fileId,
+  });
+  if (
+    typeof file.file_path !== "string" ||
+    !/^[a-zA-Z0-9_/.\-]+$/.test(file.file_path) ||
+    file.file_path.includes("..")
+  )
+    throw Error("file_path_invalid");
+  const response = await fetch(
+    `https://api.telegram.org/file/bot${await token()}/${file.file_path}`,
+    { redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) },
+  ).catch(() => {
+    throw Error("file_download_failed");
+  });
+  if (
+    !response.ok ||
+    Number(response.headers.get("content-length")) > limit
+  )
+    throw Error("file_download_failed");
+  const reader = response.body!.getReader();
+  let length = 0;
+  const chunks: Uint8Array[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.length;
+    if (length > limit) {
+      await reader.cancel();
+      throw Error("file_too_large");
+    }
+    chunks.push(value);
+  }
+  if (!length || (expectedSize && expectedSize !== length) ||
+      (file.file_size && file.file_size !== length)) throw Error("file_incomplete");
+  return Buffer.concat(chunks);
+}
+
 export async function transcribeTelegramVoice(
   token: TokenSource,
   sdk: import("@get-bb/plugin-sdk").BbPluginApi["sdk"],
@@ -216,40 +262,7 @@ export async function transcribeTelegramVoice(
 ): Promise<string> {
   if (voice.size > 15_000_000 || voice.duration > 600)
     throw Error("voice_too_large");
-  const file = await telegram(token, signal)("getFile", {
-    file_id: voice.fileId,
-  });
-  if (
-    typeof file.file_path !== "string" ||
-    !/^[a-zA-Z0-9_/.\-]+$/.test(file.file_path) ||
-    file.file_path.includes("..")
-  )
-    throw Error("voice_file_invalid");
-  const response = await fetch(
-    `https://api.telegram.org/file/bot${await token()}/${file.file_path}`,
-    { signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]) },
-  ).catch(() => {
-    throw Error("voice_download_failed");
-  });
-  if (
-    !response.ok ||
-    Number(response.headers.get("content-length")) > 15_000_000
-  )
-    throw Error("voice_download_failed");
-  const reader = response.body!.getReader();
-  let length = 0;
-  const chunks: Uint8Array[] = [];
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    length += value.length;
-    if (length > 15_000_000) {
-      await reader.cancel();
-      throw Error("voice_too_large");
-    }
-    chunks.push(value);
-  }
-  const bytes = Buffer.concat(chunks);
+  const bytes = await downloadTelegramFile(token, signal, voice.fileId, 15_000_000, voice.size);
   const result = await sdk.system.transcribeVoice({
     file: new Blob([bytes], { type: voice.mime }),
     signal,
