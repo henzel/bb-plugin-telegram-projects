@@ -61,9 +61,24 @@ The plugin menu and handlers share the `BOT_COMMANDS` table; the Telegram menu i
 | `/stop` | Request stop for the bound thread with confirmation. |
 | `/disconnect` | Remove the Telegram-to-thread binding. |
 | `/model`, `/profile`, `/section`, `/server` | Choose provider/model, CLI profile, project folder or server for a new conversation. |
-| `/tasks` | Show Lane Pilot tasks for the topic's project in the plugin. |
+| `/tasks` | Show open BB Tasks and Lane Pilot tasks for the current project. |
+| `/effort`, `/effort high` | Inspect or change the reasoning effort for the connected thread. |
 | `/use <thread-id>` | Open a connection card for a thread ID. |
 | `/say <text>` | Send text beginning with `/` to the agent. |
+
+## Questions and reasoning effort
+
+A single-choice form from the built-in `ask-user-question` plugin and renderer can be answered in Telegram. The owner sees the prompt and descriptions and can select one of two to four buttons. Reply directly to that card to enter a custom answer when allowed. An edited, expired or resolved question cannot be answered through an old card. Multiple questions, multiple selections, previews, ambiguous labels, unknown forms and prompts with options over 2,400 characters stay in BB. Native approvals and questions retain their own handlers.
+
+In a connected topic use `/effort` or the reasoning effort button in `/menu`. The current value has a check mark. Choose a level or type the command with a level advertised for this environment and model. The change applies to the next turn. No turn starts. If the model or topic changes, reopen the picker.
+
+## Linked BB Tasks
+
+Link a Tasks tracker to its BB project. In Telegram Projects → Events, enable task notifications for that project. The first successful snapshot and reads after a pause of more than 30 minutes are silent. Subsequent reads detect new tasks, changed statuses and deadlines, observed worker starts and failures. The plugin checks both sources independently at a 15-second interval. On Windows the Tasks reader uses plugin RPC directly. The optional Env Catalog token lookup remains a separate CLI setting.
+
+Notifications go to the project's main topic. Without automatic topics, a BB Tasks notification can go to the project's single visible, connected chat. If several are connected, use `/tasks` in the desired topic or configure a main topic. No topics are created by the task reader. Unlinked trackers and hidden projects are excluded.
+
+The Overview tab and `bb telegram-projects status --json` show linked trackers, active sources and source errors. Zero linked trackers means there is no visible project link to read. A failed page leaves stored snapshots intact. Lane Pilot runs and phases continue to use their existing RPCs.
 
 ## Modes and options
 

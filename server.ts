@@ -7,6 +7,7 @@ import {
 } from "./settings";
 import { fileLimit } from "./forwarding";
 import { ChatBridge } from "./chat";
+import { readTrackedTasks, tasksError, type TaskRow } from "./bb-tasks";
 import { routeUpdate } from "./ingress";
 import { menuCommands } from "./commands";
 import {
@@ -21,6 +22,7 @@ import {
   route,
   sectionFor,
   laneKindsOn,
+  taskKindsOn,
   type Events,
 } from "./events";
 import { makeChatControlPublisher, writeJsonAtomic } from "./json-file";
@@ -56,7 +58,6 @@ import {
   type Store,
   type Topic,
   type Event,
-  type Task,
   type Project,
 } from "./model";
 const statusSchema = z.object({
@@ -90,6 +91,9 @@ const statusSchema = z.object({
     }),
   ),
   tasks: z.number(),
+  taskSources: z.array(z.string()),
+  taskErrors: z.array(z.string()),
+  linkedTrackers: z.number(),
 });
 export const rpcContract = defineRpcContract({
   agencyCapabilities: {input:z.null(),output:agencyCapabilitySchema},
@@ -305,9 +309,11 @@ export default async function plugin(bb: BbPluginApi) {
   let wake: (() => void) | undefined;
   let ingressError: string | null = null;
   let ingressBackoff = 10_000;
-  let activeTasks: { task: Task; project: Project }[] = [];
-  let laneTasks: { task: Task; project: Project }[] = [];
-  let lanePolledAt = 0;
+  let activeTasks: TaskRow[] = [];
+  let tasksPolledAt = 0;
+  let taskSources: string[] = [];
+  let taskErrors: string[] = [];
+  let linkedTrackers = 0;
   const readLane = lanePilotReader((method, input) =>
     bb.sdk.plugins.callRpc({
       pluginId: "lane-pilot",
@@ -482,7 +488,10 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: x.value.threadId,
         creating: x.value.creating,
       })),
-      tasks: store.list("lptask:").length,
+      tasks: activeTasks.length,
+      taskSources,
+      taskErrors,
+      linkedTrackers,
     };
   }
   async function run() {
@@ -523,8 +532,7 @@ export default async function plugin(bb: BbPluginApi) {
     const projects = (
       await bb.sdk.projects.list({ signal: lifetime.signal })
     ).filter((p) => p.kind === "standard");
-    let taskFailure: string | null = null;
-    const allTasks: { task: Task; project: Project }[] = [];
+    const allTasks: TaskRow[] = [];
     const ev = await events();
     const folders = await folderState();
     const hidden = new Set(cfg.hideWithFolders ? folders.hidden : []);
@@ -533,37 +541,84 @@ export default async function plugin(bb: BbPluginApi) {
       dropTasksSnapshots(store);
       store.put("lpMigrated", true);
     }
-    if (laneKindsOn(ev)) {
-      try {
-        // Lane Pilot is read at most every 15 seconds, however often thread events wake the sync.
-        if (Date.now() - lanePolledAt >= 15_000) {
-          lanePolledAt = Date.now();
-          laneTasks = [];
+    // Keep the two trackers independent. An unavailable source must not suppress the other.
+    if (laneKindsOn(ev) && Date.now() - tasksPolledAt >= 15_000) {
+      tasksPolledAt = Date.now();
+      taskSources = [];
+      taskErrors = [];
+      linkedTrackers = 0;
+      const available = await bb.sdk.plugins
+        .list({ signal: lifetime.signal })
+        .then(
+          (result) =>
+            new Set(
+              result.plugins.filter((p) => p.status === "running").map((p) => p.id),
+            ),
+        )
+        .catch(() => undefined);
+      if (taskKindsOn(ev) && (!available || available.has("tasks"))) {
+        try {
+          const native = await readTrackedTasks(
+            bb.sdk.plugins,
+            store,
+            visible,
+            lifetime.signal,
+          );
+          allTasks.push(...native.rows);
+          linkedTrackers = native.linked;
+          taskSources.push("tasks");
+        } catch (e) {
+          taskErrors.push(tasksError(e));
+        }
+      }
+      if (!available || available.has("lane-pilot")) {
+        try {
           for (const project of visible) {
             const tasks = await readLane(project.id);
             ingest(store, project, tasks);
-            laneTasks.push(...tasks.map((task) => ({ task, project })));
-            // The phases of the project: stage changes, questions, the owner's word, closings (a missing RPC is an older Lane Pilot).
+            allTasks.push(...tasks.map((task) => ({ task, project })));
             const phases = await readPhases(project.id).catch(() => null);
             if (phases) {
               ingestPhases(store, project, phases);
-              for (const phase of phases) store.put("phlink:" + phase.id, { phaseId: phase.id, projectId: project.id, pmThreadId: phase.pmThreadId } satisfies PhaseLink);
+              for (const phase of phases)
+                store.put("phlink:" + phase.id, {
+                  phaseId: phase.id,
+                  projectId: project.id,
+                  pmThreadId: phase.pmThreadId,
+                } satisfies PhaseLink);
             }
           }
+          taskSources.push("lane-pilot");
+        } catch (e) {
+          taskErrors.push(laneUnavailable(e));
         }
-        allTasks.push(...laneTasks);
-      } catch (e) {
-        lanePolledAt = 0;
-        taskFailure = laneUnavailable(e);
       }
+      if (taskKindsOn(ev) && !taskSources.length && !taskErrors.length)
+        taskErrors.push("task_sources_unavailable");
+    } else if (laneKindsOn(ev)) {
+      allTasks.push(
+        ...activeTasks.filter((row) => visible.some((p) => p.id === row.project.id)),
+      );
+    } else {
+      taskSources = [];
+      taskErrors = [];
+      linkedTrackers = 0;
+      tasksPolledAt = 0;
     }
     activeTasks = allTasks;
+    const taskFailure = taskErrors[0] ?? null;
+    const delivery = { cfg, tg, ev, visible, hidden };
     // Topics live only in this database. An empty database must not recreate a full set
     // next to topics another installation already made: creation waits for explicit consent.
     if (!store.get("topicsBootstrapped")) {
       if (store.list("topic:").length) store.put("topicsBootstrapped", true);
       else {
         lastError = "topics_not_initialized";
+        if (topicsEnabled && cfg.chatEnabled && bridge) {
+          // A manual topic has no automatic project counterpart. Deliver only to a unique
+          // connected conversation for the linked project, never a guessed destination.
+          await deliverQueued(delivery, true);
+        }
         await publishProjection(cfg.companionDir, allTasks);
         return;
       }
@@ -653,9 +708,28 @@ export default async function plugin(bb: BbPluginApi) {
       store.put("topic:" + topic.key, topic);
     }
     await advanceSummaries(cfg.language as "ru" | "en", cfg);
+    await deliverQueued(delivery, false);
+    lastSync = new Date().toISOString();
+    lastError = taskFailure;
+    await publishProjection(cfg.companionDir, allTasks);
+  }
+  async function deliverQueued(
+    { cfg, tg, ev, visible, hidden }: {
+      cfg: Awaited<ReturnType<typeof settings.get>>;
+      tg: ReturnType<typeof telegram>;
+      ev: Events;
+      visible: Project[];
+      hidden: Set<string>;
+    },
+    manual: boolean,
+  ) {
+    const tr = (s: string) => translate(cfg.language as "ru" | "en", s);
+    const base = new URL(cfg.appUrl);
+    if (base.protocol !== "https:") throw new Error("public_https_url_required");
     const zone = safeTimeZone(cfg.timeZone);
     let sent = 0;
     for (const { key, value: e } of store.list<Event>("queue:")) {
+      if (manual && e.source !== "tasks") continue;
       if (sent >= 15) break;
       if (e.summary?.state === "pending") continue;
       // A task event that waited past its time is old news: dropped, never sent late.
@@ -675,7 +749,55 @@ export default async function plugin(bb: BbPluginApi) {
         if (!agency || !cfg.agencyEnabled) store.del(key);
         continue;
       }
-      const topic = store.get<Topic>("topic:" + e.projectId);
+      let topic: Pick<Topic, "threadId"> | undefined = store.get<Topic>(
+        "topic:" + e.projectId,
+      );
+      if (e.source === "tasks") {
+        if (!taskSources.includes("tasks")) continue;
+        if (
+          !activeTasks.some(
+            (row) =>
+              row.tracker &&
+              row.project.id === e.projectId &&
+              row.trackerTaskId === e.taskId &&
+              row.task.id === e.key,
+          )
+        ) {
+          store.del(key);
+          continue;
+        }
+        if (manual) {
+          const matches =
+            bridge
+              ?.bindings()
+              .filter(
+                (b) =>
+                  b.projectId === e.projectId &&
+                  b.threadId &&
+                  b.topicId > 0 &&
+                  !(b.folderId && hidden.has("f:" + b.folderId)),
+              ) ?? [];
+          const match = matches.length === 1 ? matches[0] : undefined;
+          if (!match?.threadId) continue;
+          const chat = await bb.sdk.threads
+            .get({ threadId: match.threadId, signal: lifetime.signal })
+            .catch(() => null);
+          if (
+            !chat ||
+            chat.projectId !== e.projectId ||
+            chat.visibility === "hidden" ||
+            chat.archivedAt ||
+            chat.deletedAt ||
+            !bridge
+              ?.bindings()
+              .some(
+                (b) => b.topicId === match.topicId && b.revision === match.revision,
+              )
+          )
+            continue;
+          topic = { threadId: match.topicId };
+        }
+      }
       if (!topic?.threadId) continue;
       if (agency && e.agencyTopicId !== topic.threadId) continue;
       // Keep deliveries bound to their original topic.
@@ -717,7 +839,8 @@ export default async function plugin(bb: BbPluginApi) {
                         ? "/plugins/agency/overview/jobs/" + encodeURIComponent(e.key)
                         : phaseEvent
                           ? "/plugins/lane-pilot/lane-pilot-cockpit/phases"
-                          // A Lane Pilot task lives in its run's PM chat; the Tasks plugin is gone.
+                          : e.source === "tasks"
+                            ? "/plugins/tasks/tasks/task/" + encodeURIComponent(e.key)
                           : e.pmThreadId
                             ? "/projects/" + encodeURIComponent(e.projectId) + "/threads/" + encodeURIComponent(e.pmThreadId)
                             : "/plugins/lane-pilot/lane-pilot"),
@@ -764,9 +887,6 @@ export default async function plugin(bb: BbPluginApi) {
     // Keep dedupe receipts for a month. Task/worker snapshots contain metadata only.
     for (const { key, value: at } of store.list<number>("sent:"))
       if (at < Date.now() - 30 * 86400_000) store.del(key);
-    lastSync = new Date().toISOString();
-    lastError = taskFailure;
-    await publishProjection(cfg.companionDir, allTasks);
   }
   // A hidden worker thread writes the summary with the chosen BB model; the sync loop only
   // polls it, so a slow model never blocks other deliveries. Failures keep the full reply.
@@ -945,10 +1065,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
   // Only for a companion service that reads topics from a file (for example SMS delivery).
-  async function publishProjection(
-    dir: string,
-    items: { task: Task; project: Project }[],
-  ) {
+  async function publishProjection(dir: string, items: TaskRow[]) {
     if (!dir) return;
     const data = {
       botId: botId(),
@@ -966,12 +1083,12 @@ export default async function plugin(bb: BbPluginApi) {
           .map((b) => ({ topicId: b.topicId, projectId: b.projectId })) ?? [],
       tasks: items
         .filter((x) => !["done", "canceled"].includes(x.task.status))
-        .map(({ task, project }) => ({
+        .map(({ task, project, tracker }) => ({
           key: task.id,
           title: task.title,
           status: task.status,
           projectId: project.id,
-          tracker: project.name,
+          tracker: tracker ?? project.name,
         }))
         .slice(0, 500),
     };
@@ -1107,7 +1224,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.cli.register({
     name: "telegram-projects",
-    summary: "BB project topics, chats and Lane Pilot task notifications in Telegram",
+    summary: "BB project topics, chats, BB Tasks and Lane Pilot notifications in Telegram",
     commands: [
       {
         name: "resume-forward",
@@ -1273,6 +1390,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   settings.onChange(() => {
+    tasksPolledAt = 0;
     wake?.();
   });
   bb.background.service("project-task-sync", {
@@ -1426,13 +1544,14 @@ export default async function plugin(bb: BbPluginApi) {
   function taskList(topicId: number, language: "ru" | "en") {
     const tr = (s: string) => translate(language, s);
     const projectId =
-      store.list<Topic>("topic:").find((x) => x.value.threadId === topicId)
-        ?.value.key ??
-      bridge?.bindings().find((b) => b.topicId === topicId)?.projectId;
+      store.list<Topic>("topic:").find((x) => x.value.threadId === topicId)?.value
+        .key ?? bridge?.bindings().find((b) => b.topicId === topicId)?.projectId;
     const project = projectId?.startsWith("proj_")
       ? store.get<Topic>("topic:" + projectId)
       : undefined;
     const names: Record<string, string> = {
+      backlog: tr("в планах"),
+      in_review: tr("нужна проверка"),
       todo: tr("к выполнению"),
       in_progress: tr("в работе"),
       blocked: tr("заблокирована"),
@@ -1440,21 +1559,25 @@ export default async function plugin(bb: BbPluginApi) {
     const list = activeTasks.filter(
       (x) =>
         !["done", "canceled"].includes(x.task.status) &&
-        (!project || x.project.id === project.key),
+        (!projectId?.startsWith("proj_") || x.project.id === projectId),
     );
     return (
       "📋 " +
-      (project?.name ?? tr("Активные задачи")) +
+      (project?.name ??
+        (projectId?.startsWith("proj_") ? list[0]?.project.name : undefined) ??
+        tr("Активные задачи")) +
       "\n\n" +
       (list.length
         ? list
             .slice(0, 12)
             .map(
-              ({ task, project }) =>
-                `${task.id} · ${project.name}\n${task.title.slice(0, 140)}\n${names[task.status] ?? task.status}`,
+              ({ task, project, tracker }) =>
+                `${task.id} · ${tracker ?? project.name}\n${task.title.slice(0, 140)}\n${names[task.status] ?? task.status}`,
             )
             .join("\n\n")
-        : tr("Активных задач нет.")) +
+        : taskErrors.length
+          ? tr("Список задач пока недоступен.")
+          : tr("Активных задач нет.")) +
       (list.length > 12
         ? tr("\n\nЕщё ") + String(list.length - 12) + tr(" — в BB.")
         : "")

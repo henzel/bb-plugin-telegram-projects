@@ -1,14 +1,14 @@
 {
   "name": "bb-plugin-telegram-projects",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "type": "module",
   "engines": {
     "bb": ">=0.43",
-    "bbPluginSdk": ">=0.4.87"
+    "bbPluginSdk": ">=0.6.104"
   },
   "bb": {
     "name": "Telegram Projects",
-    "description": "BB projects as Telegram topics: agent reports and summaries, Lane Pilot task events, and chat with BB threads by text, voice or forwarded attachments.",
+    "description": "BB projects as Telegram topics: agent reports and summaries, BB Tasks and Lane Pilot events, and chat with BB threads by text, voice or forwarded attachments.",
     "branding": {
       "icon": "MessageSquare"
     },
@@ -46,7 +46,7 @@
     "typescript": "^5.7.0",
     "vaul": "^1.1.2"
   },
-  "description": "Work with BB agents from Telegram: per-project topics, agent reports and summaries, Lane Pilot task events, and chat with any BB thread by text, voice or forwarded attachments.",
+  "description": "Work with BB agents from Telegram: per-project topics, agent reports and summaries, BB Tasks and Lane Pilot events, and chat with any BB thread by text, voice or forwarded attachments.",
   "keywords": [
     "bb",
     "bb-plugin",

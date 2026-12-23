@@ -20,7 +20,7 @@ sources:
 
 # Telegram Projects overview
 
-TL;DR: Telegram Projects links BB project topics to agent reports, Lane Pilot task notifications, and owner-controlled text or voice conversations with BB threads. (server.ts:149-208), (chat.ts:129-188)
+TL;DR: Telegram Projects links BB project topics to agent reports, BB Tasks and Lane Pilot notifications, and owner-controlled text or voice conversations with BB threads. (server.ts:149-208), (chat.ts:129-188)
 
 ## What it does
 
@@ -28,6 +28,7 @@ TL;DR: Telegram Projects links BB project topics to agent reports, Lane Pilot ta
 - Delivers configured BB thread and task events; event settings include enabled state, sound and project selection. (events.ts:15-31), (app.tsx:648-715)
 - Supports full agent reports or a generated summary mode, selected through plugin preferences. (server.ts:214-234), (model.ts:25-47)
 - Connects a Telegram topic to a BB thread. The bridge accepts text, supported callbacks and voice metadata, then relays BB output to Telegram. (chat.ts:27-44), (chat.ts:129-160)
+- Reads linked BB Tasks trackers over RPC on every operating system. Simple official questions can be answered in the topic, and `/effort` adjusts the reasoning level of its connected chat.
 - Reads Lane Pilot tasks through `list_runs` and `get_run_card`, using each task's latest attempt for displayed status. (adapters.ts:127-175)
 - Provides a bilingual plugin panel and bot text. English lookup falls back to the input text when a translation is absent. (app.tsx:42-56), (locale.ts:232-234)
 

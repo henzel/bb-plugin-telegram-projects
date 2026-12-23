@@ -27,9 +27,13 @@ export function saveChatUpdate(ctx: Context, root = CHAT_ROOT) {
   if (!m) return false;
   const callback = ctx.callbackQuery?.data;
   if (callback && !callback.startsWith("bb:")) return false;
+  const forwarded =
+    !callback &&
+    Boolean(m.forward_origin || m.is_automatic_forward || "forward_date" in m);
   const text =
     "text" in m ? m.text : "forum_topic_created" in m ? "/project" : undefined;
-  if (!callback && text?.match(/^\/tasks(?:@\w+)?(?:\s|$)/)) return false;
+  if (!callback && !forwarded && text?.match(/^\/tasks(?:@\w+)?(?:\s|$)/))
+    return false;
   if (
     !callback &&
     !text &&
@@ -48,6 +52,13 @@ export function saveChatUpdate(ctx: Context, root = CHAT_ROOT) {
     messageId: m.message_id,
     text: callback ? undefined : text?.slice(0, 16000),
     callback,
+    ...(forwarded && { forwarded: true }),
+    ...(!callback &&
+      "forum_topic_created" in m && {
+        topicCreated: m.forum_topic_created?.is_name_implicit
+          ? "implicit"
+          : "manual",
+      }),
     replyTo:
       "reply_to_message" in m ? m.reply_to_message?.message_id : undefined,
     voice: v

@@ -89,6 +89,16 @@ export const BOT_COMMANDS: BotCommand[] = [
     hintEn: "Provider and model for a new chat.",
   },
   {
+    command: "effort",
+    group: "agent",
+    ru: "Уровень рассуждений",
+    en: "Reasoning effort",
+    hintRu:
+      "Уровень рассуждений подключённого чата. Можно выбрать кнопкой или отправить /effort high.",
+    hintEn:
+      "Choose the connected chat's reasoning effort with a button or send /effort high.",
+  },
+  {
     command: "profile",
     group: "agent",
     ru: "Профиль агента",
@@ -117,8 +127,8 @@ export const BOT_COMMANDS: BotCommand[] = [
     group: "tasks",
     ru: "Активные задачи",
     en: "Active tasks",
-    hintRu: "Открытые задачи Lane Pilot проекта этой темы.",
-    hintEn: "Open Lane Pilot tasks of this topic's project.",
+    hintRu: "Открытые задачи BB Tasks и Lane Pilot для проекта этой темы.",
+    hintEn: "Open BB Tasks and Lane Pilot tasks for this topic’s project.",
   },
   {
     command: "use",
