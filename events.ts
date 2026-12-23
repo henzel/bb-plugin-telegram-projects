@@ -81,6 +81,7 @@ export function eventKind(e: Pick<Event, "kind" | "status">): EventKind | null {
   if (e.kind === "worker_error") return "worker_error";
   if (e.kind === "created") return "task_created";
   if (e.kind === "started") return "task_started";
+  if (e.kind === "due") return "task_status";
   if (e.kind === "status")
     return e.status === "done" ? "task_done" : "task_status";
   return null;

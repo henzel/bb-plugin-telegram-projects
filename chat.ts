@@ -1,3 +1,4 @@
+import { ownerQuestion } from "./owner-question";
 import {
   attachmentSchema,
   batchKey,
@@ -85,6 +86,7 @@ type Action = {
   expires: number;
   used?: boolean;
   routed?: boolean;
+  formId?: string;
 };
 type Inbox = {
   input: ChatInput;
@@ -222,6 +224,7 @@ export class ChatBridge {
     text: string,
     arg?: string,
     extra?: string,
+    formId?: string,
   ): Key {
     const id = fresh();
     this.s.put("chat:button:" + id, {
@@ -230,6 +233,7 @@ export class ChatBridge {
       kind,
       arg,
       extra,
+      formId,
       expires: Date.now() + 86400_000,
     } satisfies Action);
     return { text, callback_data: "bb:" + id };
@@ -262,6 +266,7 @@ export class ChatBridge {
       ],
       ...(b.threadId
         ? [
+            [this.button(b, "effort", this.tr("Уровень рассуждений"))],
             [
               this.button(b, "stopConfirm", this.tr("⏹ Остановить")),
               this.button(b, "disconnect", this.tr("Отключиться")),
@@ -974,6 +979,121 @@ export class ChatBridge {
       keys,
     );
   }
+  private async effort(b: Binding, level?: string, expectedTarget?: string) {
+    if (!b.threadId) {
+      this.enqueue(b.topicId, this.tr("Сначала подключи чат через /chats."));
+      return;
+    }
+    const thread = await this.validThread(b, b.threadId);
+    const options = await this.d.sdk.threads.defaultExecutionOptions({
+      threadId: thread.id,
+      signal: this.d.signal,
+    });
+    if (!options) {
+      this.enqueue(
+        b.topicId,
+        this.tr("Не удалось определить текущую модель BB."),
+      );
+      return;
+    }
+    const target = JSON.stringify([
+      thread.providerId,
+      thread.environmentId,
+      options.model,
+    ]);
+    if (expectedTarget !== undefined && expectedTarget !== target) {
+      this.enqueue(
+        b.topicId,
+        this.tr("Модель изменилась. Открой /effort заново."),
+      );
+      return;
+    }
+    const request = {
+      providerId: thread.providerId,
+      selectedModel: options.model,
+      signal: this.d.signal,
+    };
+    const catalog = await this.d.sdk.providers
+      .models(
+        thread.environmentId
+          ? { ...request, environmentId: thread.environmentId }
+          : request,
+      )
+      .catch(() => undefined);
+    const model =
+      catalog?.models.find((m) => m.model === options.model) ??
+      catalog?.selectedOnlyModels?.find((m) => m.model === options.model);
+    if (catalog?.modelLoadError || !model) {
+      this.enqueue(
+        b.topicId,
+        this.tr("Не удалось загрузить уровни рассуждений текущей модели."),
+      );
+      return;
+    }
+    const levels = Array.from(
+      new Set(
+        model.supportedReasoningEfforts.map((entry) => entry.reasoningEffort),
+      ),
+    );
+    if (levels.length === 0) {
+      this.enqueue(
+        b.topicId,
+        this.tr("У текущей модели нет доступных уровней рассуждений."),
+      );
+      return;
+    }
+    const selected = levels.find((value) => value === level);
+    if (selected !== undefined) {
+      const current = await this.d.sdk.threads.defaultExecutionOptions({
+        threadId: thread.id,
+        signal: this.d.signal,
+      });
+      const latest = await this.validThread(b, thread.id);
+      if (
+        current?.model !== options.model ||
+        thread.providerId !== latest.providerId ||
+        thread.environmentId !== latest.environmentId ||
+        this.binding(b.topicId)?.revision !== b.revision
+      ) {
+        this.enqueue(
+          b.topicId,
+          this.tr("Модель изменилась. Открой /effort заново."),
+        );
+        return;
+      }
+      await this.d.sdk.threads.update({
+        threadId: thread.id,
+        reasoningLevel: selected,
+      });
+      this.enqueue(
+        b.topicId,
+        this.tr("Уровень со следующего запуска: ") + selected,
+        [[this.button(b, "menu", this.tr("В меню"))]],
+      );
+      return;
+    }
+    const keys = levels.map((value) => [
+      this.button(
+        b,
+        "effort",
+        value === options.reasoningLevel ? "✓ " + value : value,
+        value,
+        target,
+      ),
+    ]);
+    keys.push([this.button(b, "menu", this.tr("В меню"))]);
+    this.enqueue(
+      b.topicId,
+      (level === undefined
+        ? ""
+        : this.tr("Выбери один из доступных уровней.\n")) +
+        model.displayName +
+        "\n" +
+        this.tr("Текущий уровень рассуждений: ") +
+        (options.reasoningLevel || this.tr("По умолчанию BB")),
+      keys,
+    );
+  }
   private currentBatch(topicId: number) {
     const batch = this.s.get<Batch>(batchKey(topicId));
     if (
@@ -1573,6 +1693,7 @@ export class ChatBridge {
       "provider",
       "models",
       "model",
+      "effort",
       "hosts",
       "host",
       "profiles",
@@ -1647,7 +1768,7 @@ export class ChatBridge {
         this.enqueue(input.topicId, this.tr("Кнопка устарела. Открой /menu."));
         return;
       }
-      if (batch && !["stop", "resolve"].includes(a.kind))
+      if (batch && !["stop", "resolve", "effort"].includes(a.kind))
         return this.batchMenu(batch);
       this.s.put("chat:button:" + id, { ...a, used: true });
       if (a.kind === "project") {
@@ -1694,6 +1815,40 @@ export class ChatBridge {
       await this.action(b, a);
       return;
     }
+    // A Telegram Reply is addressed to its card, even after /new or a move.
+    // It must never start another thread, answer a different prompt or confirm a draft.
+    const answering =
+      !input.forwarded && input.replyTo
+        ? this.s.get<{
+            threadId: string;
+            interactionId: string;
+            revision: string;
+            formId?: string;
+          }>("chat:question:" + topicId + ":" + input.replyTo)
+        : undefined;
+    if (answering) {
+      if (
+        reserved ||
+        !b?.threadId ||
+        b.threadId !== answering.threadId ||
+        b.revision !== answering.revision
+      ) {
+        this.enqueue(
+          topicId,
+          this.tr("Вопрос относится к прежнему подключению. Открой /menu."),
+        );
+        return;
+      }
+      if (input.attachment) {
+        this.enqueue(
+          topicId,
+          this.tr("Для этого вопроса выбери кнопку или открой BB."),
+        );
+        return;
+      }
+      if (!input.voice && input.text?.trim())
+        return this.answerText(b, answering, input.text.trim());
+    }
     let text = input.text?.trim() ?? "";
     const [raw, ...args] = text.split(/\s+/);
     const cmd = raw?.split("@")[0].toLowerCase();
@@ -1707,7 +1862,7 @@ export class ChatBridge {
       !reserved &&
       batch &&
       !payload &&
-      !["/cancel", "/stop", "/history"].includes(cmd)
+      !["/cancel", "/stop", "/history", "/effort"].includes(cmd)
     )
       return this.batchMenu(batch);
     if (!reserved && batch && !payload && cmd === "/cancel")
@@ -1726,12 +1881,6 @@ export class ChatBridge {
       /^(да|ок|ok|yes|go|давай)[.!]?$/i.test(text)
     )
       return this.deliverBatch(batch, batch.confirm);
-    const answering =
-      b?.threadId &&
-      input.replyTo &&
-      !input.forwarded &&
-      !input.attachment &&
-      this.s.get("chat:question:" + topicId + ":" + input.replyTo);
     if (
       !reserved &&
       !answering &&
@@ -1775,6 +1924,16 @@ export class ChatBridge {
         ),
       );
       return;
+    }
+    if (cmd === "/effort") {
+      if (args.length > 1) {
+        this.enqueue(
+          input.topicId,
+          this.tr("Используй /effort или, например, /effort high."),
+        );
+        return;
+      }
+      return this.effort(b, args[0]?.toLowerCase());
     }
     const commands: Record<string, string> = {
       "/chats": "sessions",
@@ -1851,17 +2010,7 @@ export class ChatBridge {
       );
       return;
     }
-    if (b.threadId && input.replyTo) {
-      const q = this.s.get<{
-        threadId: string;
-        interactionId: string;
-        revision: string;
-      }>("chat:question:" + input.topicId + ":" + input.replyTo);
-      if (q) {
-        await this.answerText(b, q, text);
-        return;
-      }
-    }
+    if (answering) return this.answerText(b, answering, text);
     if (b.threadId) {
       const pending = await this.d.sdk.threads.interactions.list({
         threadId: b.threadId,
@@ -2176,6 +2325,8 @@ export class ChatBridge {
       }
       case "models":
         return this.models(b, Number(a.arg) || 0);
+      case "effort":
+        return this.effort(b, a.arg, a.extra);
       case "model": {
         const t = b.threadId
           ? await this.validThread(b, b.threadId)
@@ -2265,6 +2416,18 @@ export class ChatBridge {
       return;
     }
     const payload = interaction.payload;
+    const form = ownerQuestion(interaction);
+    if (
+      form?.formId !== a.formId ||
+      interaction.id !== a.arg ||
+      this.binding(b.topicId)?.revision !== b.revision
+    ) {
+      this.enqueue(
+        b.topicId,
+        this.tr("Вопрос изменился. Открой актуальную карточку в BB."),
+      );
+      return;
+    }
     if (
       payload.kind === "approval" &&
       (a.extra === "allow_once" || a.extra === "deny") &&
@@ -2284,27 +2447,46 @@ export class ChatBridge {
                     : null,
               },
       });
-    else if (
-      payload.kind === "user_question" &&
-      payload.questions.length === 1
-    ) {
-      const q = payload.questions[0];
+    else if (form?.questions.length === 1) {
+      const q = form.questions[0];
       const option = q.options?.find((o) => o.value === a.extra);
       if (!option || q.multiSelect) throw Error("unsupported_question");
-      await this.d.sdk.threads.interactions.resolve({
-        threadId: b.threadId,
-        interactionId: interaction.id,
-        resolution: {
-          kind: "user_answer",
-          answers: { [q.id]: { selected: [option.value] } },
-        },
+      await this.submitAnswer(b.threadId, interaction.id, q.id, !!form.formId, {
+        selected: [option.value],
       });
     } else throw Error("unsupported_question");
     this.enqueue(b.topicId, this.tr("Ответ передан BB."));
   }
+  private async submitAnswer(
+    threadId: string,
+    interactionId: string,
+    questionId: string,
+    plugin: boolean,
+    answer: { selected: string[]; freeText?: string },
+  ) {
+    const answers = { [questionId]: answer };
+    if (plugin) {
+      await this.d.sdk.threads.interactions.respond({
+        threadId,
+        interactionId,
+        value: { answers },
+      });
+    } else {
+      await this.d.sdk.threads.interactions.resolve({
+        threadId,
+        interactionId,
+        resolution: { kind: "user_answer", answers },
+      });
+    }
+  }
   private async answerText(
     b: Binding,
-    q: { threadId: string; interactionId: string; revision: string },
+    q: {
+      threadId: string;
+      interactionId: string;
+      revision: string;
+      formId?: string;
+    },
     text: string,
   ) {
     if (q.threadId !== b.threadId || q.revision !== b.revision) {
@@ -2322,10 +2504,23 @@ export class ChatBridge {
       this.enqueue(b.topicId, this.tr("Этот вопрос уже закрыт."));
       return;
     }
+    const form = ownerQuestion(i);
     if (
-      i.payload.kind !== "user_question" ||
-      i.payload.questions.length !== 1 ||
-      !i.payload.questions[0].allowFreeText
+      form?.formId !== q.formId ||
+      i.id !== q.interactionId ||
+      this.binding(b.topicId)?.revision !== b.revision
+    ) {
+      this.enqueue(
+        b.topicId,
+        this.tr("Вопрос изменился. Открой актуальную карточку в BB."),
+      );
+      return;
+    }
+    if (
+      !form ||
+      form.questions.length !== 1 ||
+      !form.questions[0].allowFreeText ||
+      (form.formId && text.length > 4096)
     ) {
       this.enqueue(
         b.topicId,
@@ -2333,19 +2528,23 @@ export class ChatBridge {
       );
       return;
     }
-    const question = i.payload.questions[0];
-    await this.d.sdk.threads.interactions.resolve({
-      threadId: q.threadId,
-      interactionId: q.interactionId,
-      resolution: {
-        kind: "user_answer",
-        answers: { [question.id]: { selected: [], freeText: text } },
-      },
-    });
+    await this.submitAnswer(
+      q.threadId,
+      q.interactionId,
+      form.questions[0].id,
+      !!form.formId,
+      { selected: [], freeText: text },
+    );
     this.enqueue(b.topicId, this.tr("Ответ передан BB."));
   }
   private question(b: Binding, i: PendingInteraction) {
-    const id = "question:" + b.revision + ":" + i.id;
+    const form = ownerQuestion(i);
+    const id =
+      "question:" +
+      b.revision +
+      ":" +
+      i.id +
+      (form?.formId ? ":" + form.formId : "");
     if (this.s.get("chat:out:" + id)) return;
     let text = this.tr("❓ BB ждёт ответа\n");
     const keys: Key[][] = [];
@@ -2369,17 +2568,21 @@ export class ChatBridge {
               decision,
             ),
           ]);
-    } else if (i.payload.kind === "user_question") {
-      text += i.payload.questions
-        .map((q) => q.prompt)
-        .join("\n\n")
-        .slice(0, 2400);
-      if (i.payload.questions.length === 1) {
-        const q = i.payload.questions[0];
+    } else if (form) {
+      text += form.prompt.slice(0, 2400);
+      if (form.questions.length === 1) {
+        const q = form.questions[0];
         if (!q.multiSelect)
           for (const o of q.options ?? [])
             keys.push([
-              this.button(b, "resolve", label(o.label), i.id, o.value),
+              this.button(
+                b,
+                "resolve",
+                label(o.label),
+                i.id,
+                o.value,
+                form.formId,
+              ),
             ]);
         if (q.allowFreeText)
           text += this.tr(
@@ -2393,6 +2596,7 @@ export class ChatBridge {
       threadId: b.threadId,
       interactionId: i.id,
       revision: b.revision,
+      formId: form?.formId,
     });
   }
   async observe() {

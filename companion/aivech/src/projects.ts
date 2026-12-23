@@ -55,13 +55,15 @@ export function projectList() {
 export function taskList(threadId?: number) {
   const s = projectState();
   if (!s) return tr("Список задач пока недоступен.");
-  const bound = s.chatBindings?.find((b) => b.topicId === threadId);
-  const project = s.topics.find(
-    (t) =>
-      (t.threadId === threadId || t.key === bound?.projectId) &&
-      t.key.startsWith("proj_"),
-  );
-  const list = s.tasks.filter((t) => !project || t.projectId === project.key);
+  return formatTasks(s, threadId);
+}
+export function formatTasks(s: Projection, threadId?: number) {
+  const projectId =
+    s.topics.find((t) => t.threadId === threadId && t.key.startsWith("proj_"))
+      ?.key ??
+    s.chatBindings?.find((b) => b.topicId === (threadId ?? 0))?.projectId;
+  const project = s.topics.find((t) => t.key === projectId);
+  const list = s.tasks.filter((t) => !projectId || t.projectId === projectId);
   const names: Record<string, string> = {
     backlog: tr("в планах"),
     todo: tr("к выполнению"),

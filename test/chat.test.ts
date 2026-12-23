@@ -53,7 +53,16 @@ function fixture() {
         { id: "codex", displayName: "Codex", available: true },
       ],
       models: async () => ({
-        models: [{ model: "model-a", displayName: "Модель A" }],
+        models: [
+          {
+            model: "model-a",
+            displayName: "Модель A",
+            supportedReasoningEfforts: [
+              { reasoningEffort: "low" },
+              { reasoningEffort: "high" },
+            ],
+          },
+        ],
         modelLoadError: null,
       }),
     },
@@ -74,7 +83,10 @@ function fixture() {
       }),
     },
     threads: {
-      defaultExecutionOptions: async () => ({ model: "model-a" }),
+      defaultExecutionOptions: async () => ({
+        model: "model-a",
+        reasoningLevel: "low",
+      }),
       get: async ({ threadId }: any) => ({ ...thread, id: threadId }),
       list: async () => [thread],
       spawn: async (a: any) => {
@@ -100,6 +112,11 @@ function fixture() {
         resolve: async (a: any) => {
           calls.push(["resolve", a]);
           interactions[0].status = "resolved";
+        },
+        respond: async (a: any) => {
+          calls.push(["respond", a]);
+          interactions.find((i) => i.id === a.interactionId).status =
+            "resolved";
         },
       },
     },
@@ -175,6 +192,189 @@ test("new message creates visible BB chat; subsequent message reuses it", async 
     assert.equal(f.calls[1][1].threadId, "thr_one");
   } finally {
     f.cleanup();
+  }
+});
+
+function ownerForm() {
+  return {
+    id: "owner-card-v1",
+    status: "pending",
+    origin: {
+      kind: "plugin",
+      pluginId: "ask-user-question",
+      rendererId: "ask-user-question",
+    },
+    payload: {
+      kind: "plugin",
+      title: "Ответ v1",
+      data: {
+        questions: [
+          {
+            id: "q0",
+            prompt: "Точный текст и адресат v1",
+            multiSelect: false,
+            allowFreeText: true,
+            options: [
+              {
+                value: "q0o0",
+                label: "Согласовать",
+                description: "Только версия 1",
+              },
+              {
+                value: "q0o1",
+                label: "Доработать",
+                description: "Написать правку",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+}
+test("official owner form sends exact buttons and resolves one use via public respond", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("Run"));
+    f.setQuestions([ownerForm()]);
+    await f.bridge.observe();
+    await f.bridge.flush();
+    const card = f.sent.find((x) =>
+      x.text?.includes("Точный текст и адресат v1"),
+    );
+    assert.ok(card);
+    const keys = card.reply_markup.inline_keyboard.flat();
+    assert.deepEqual(
+      keys.filter((k: any) => k.callback_data).map((k: any) => k.text),
+      ["Согласовать", "Доработать"],
+    );
+    await f.press("resolve");
+    await f.press("resolve");
+    const calls = f.calls.filter((x) => x[0] === "respond");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0][1].value, {
+      answers: { q0: { selected: ["q0o1"] } },
+    });
+    assert.equal(f.calls.filter((x) => x[0] === "resolve").length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+test("owner Reply text reaches exact form; later text does not reopen it", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("Run"));
+    f.setQuestions([ownerForm()]);
+    await f.bridge.observe();
+    await f.bridge.flush();
+    const record = f.store
+      .list<any>("chat:question:")
+      .find((x) => x.value.interactionId === "owner-card-v1")!;
+    assert.ok(record);
+    const replyTo = Number(record.key.split(":").at(-1));
+    await f.bridge.handle({ ...f.input("Моя правка"), replyTo });
+    await f.bridge.handle({ ...f.input("Повтор"), replyTo });
+    const calls = f.calls.filter((x) => x[0] === "respond");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0][1].value, {
+      answers: { q0: { selected: [], freeText: "Моя правка" } },
+    });
+  } finally {
+    f.cleanup();
+  }
+});
+test("owner form callback rejects changed binding and non-owner", async () => {
+  const f = fixture();
+  try {
+    await f.bridge.handle(f.input("Run"));
+    f.setQuestions([ownerForm()]);
+    await f.bridge.observe();
+    const key = [...f.data].find(
+      ([k, v]) => k.startsWith("chat:button:") && v.kind === "resolve",
+    )![0];
+    const callback = "bb:" + key.slice("chat:button:".length);
+    assert.throws(() =>
+      f.bridge.accept({ ...f.input(""), callback, ownerId: 22 }),
+    );
+    const b = f.store.get<any>("chat:binding:100");
+    f.store.put("chat:binding:100", { ...b, revision: "new-binding" });
+    await f.bridge.handle({ ...f.input(""), callback });
+    assert.equal(f.calls.filter((x) => x[0] === "respond").length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+test("unrecognized, complex and truncated plugin forms never get approval buttons", async () => {
+  for (const change of [
+    (q: any) => {
+      q.origin.pluginId = "other-plugin";
+    },
+    (q: any) => {
+      q.origin.rendererId = "other-renderer";
+    },
+    (q: any) => {
+      q.payload.data.questions.push(q.payload.data.questions[0]);
+    },
+    (q: any) => {
+      q.payload.data.questions[0].options.pop();
+    },
+    (q: any) => {
+      q.payload.data.questions[0].options[0].description = "x".repeat(2400);
+    },
+    (q: any) => {
+      q.payload.data.questions[0].options[0].label = "x".repeat(49);
+    },
+    (q: any) => {
+      q.payload.data.questions[0].options[0].label = "   ";
+    },
+    (q: any) => {
+      const [a, b] = q.payload.data.questions[0].options;
+      a.label = "Approve\npost";
+      b.label = "Approve post";
+    },
+    (q: any) => {
+      const [a, b] = q.payload.data.questions[0].options;
+      a.label = "Approve  post";
+      b.label = "Approve post";
+    },
+    (q: any) => {
+      const [a, b] = q.payload.data.questions[0].options;
+      a.label = "Approve\u00a0post";
+      b.label = "Approve post";
+    },
+    (q: any) => {
+      q.payload.data.questions[0].multiSelect = true;
+    },
+    (q: any) => {
+      q.payload.data.questions[0].prompt = "x".repeat(2401);
+    },
+    (q: any) => {
+      q.payload.data.questions[0].options[0].preview = "unseen picture";
+    },
+    (q: any) => {
+      q.payload.data.questions[0].options[1].value = "q0o0";
+    },
+  ]) {
+    const f = fixture();
+    try {
+      await f.bridge.handle(f.input("Run"));
+      const q = ownerForm();
+      change(q);
+      f.setQuestions([q]);
+      await f.bridge.observe();
+      await f.bridge.flush();
+      assert.equal(
+        [...f.data].some(
+          ([k, v]) => k.startsWith("chat:button:") && v.kind === "resolve",
+        ),
+        false,
+      );
+      assert.ok(
+        f.sent.some((x) => x.text?.includes("Эта форма открывается в BB")),
+      );
+    } finally {
+      f.cleanup();
+    }
   }
 });
 test("custom Telegram topic can bind a project before sending", async () => {
@@ -294,6 +494,80 @@ test("model menu uses BB catalog and does not alter other chats", async () => {
   } finally {
     f.cleanup();
   }
+});
+test("effort picker uses the connected thread's model and saves a choice once", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  const models = f.sdk.providers.models;
+  f.sdk.providers.models = async (args: any) => {
+    assert.equal(args.providerId, "codex");
+    assert.equal(args.environmentId, "env_one");
+    return models();
+  };
+
+  await f.bridge.handle(f.input("Run"));
+  await f.bridge.handle(f.input("/effort"));
+  await f.bridge.flush();
+  assert.match(f.sent.at(-1).text, /Текущий уровень рассуждений: low/);
+  assert.deepEqual(
+    f.sent
+      .at(-1)
+      .reply_markup.inline_keyboard.flat()
+      .map((key: { text: string }) => key.text),
+    ["✓ low", "high", "В меню"],
+  );
+
+  await f.press("effort");
+  await f.press("effort");
+  await f.bridge.flush();
+  assert.deepEqual(
+    f.calls.map(([kind]) => kind),
+    ["spawn", "update"],
+  );
+  assert.equal(f.calls[1][1].threadId, "thr_one");
+  assert.equal(f.calls[1][1].reasoningLevel, "high");
+  assert.ok(
+    f.sent.some((message) =>
+      message.text.includes("Уровень со следующего запуска: high"),
+    ),
+  );
+});
+
+test("effort accepts a supported argument and rejects unsupported levels", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  await f.bridge.handle(f.input("/effort@Bot HIGH"));
+  await f.bridge.handle(f.input("/effort max"));
+  await f.bridge.flush();
+  assert.deepEqual(
+    f.calls.map(([kind]) => kind),
+    ["spawn", "update"],
+  );
+  assert.equal(f.calls[1][1].reasoningLevel, "high");
+  assert.match(f.sent.at(-1).text, /Выбери один из доступных уровней/);
+});
+
+test("effort needs a connected thread and rejects a picker for an old model", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("/effort high"));
+  await f.bridge.flush();
+  assert.match(f.sent.at(-1).text, /подключи чат через \/chats/);
+
+  await f.bridge.handle(f.input("Run"));
+  await f.bridge.handle(f.input("/effort"));
+  f.sdk.threads.defaultExecutionOptions = async () => ({
+    model: "model-b",
+    reasoningLevel: "low",
+  });
+  await f.press("effort");
+  await f.bridge.flush();
+  assert.deepEqual(
+    f.calls.map(([kind]) => kind),
+    ["spawn"],
+  );
+  assert.match(f.sent.at(-1).text, /Модель изменилась/);
 });
 test("only final agent text sent once, not tool commentary or previous turns", async () => {
   const f = fixture();
@@ -810,4 +1084,146 @@ test("Connect via /chats can reclaim a chat from a deleted Telegram topic", asyn
   } finally {
     f.cleanup();
   }
+});
+
+test("an edited official prompt rejects both an old caption choice and an old Reply", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  const form = ownerForm();
+  f.setQuestions([form]);
+  await f.bridge.observe();
+  await f.bridge.flush();
+  const replyTo = Number(
+    f.store.list<any>("chat:question:")[0].key.split(":").at(-1),
+  );
+  form.payload.data.questions[0].options[1].description =
+    "Edited after the menu was sent";
+  await f.press("resolve");
+  await f.bridge.handle({ ...f.input("reply"), replyTo });
+  assert.deepEqual(
+    f.calls.map((x) => x[0]),
+    ["spawn"],
+  );
+  await f.bridge.observe();
+  await f.bridge.flush();
+  assert.ok(
+    f.sent.some((x) => x.text.includes("Edited after the menu was sent")),
+  );
+});
+test("official questions without free text accept only an explicit option", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  const form = ownerForm();
+  form.payload.data.questions[0].allowFreeText = false;
+  f.setQuestions([form]);
+  await f.bridge.observe();
+  await f.bridge.flush();
+  const replyTo = Number(
+    f.store.list<any>("chat:question:")[0].key.split(":").at(-1),
+  );
+  await f.bridge.handle({ ...f.input("reply"), replyTo });
+  assert.equal(f.calls.length, 1);
+  await f.press("resolve");
+  assert.equal(f.calls.at(-1)[0], "respond");
+});
+
+test("selected-only models support effort; invalid or missing levels never start a turn", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  let error = false;
+  f.sdk.providers.models = async (args: any) => {
+    assert.equal(args.selectedModel, "model-a");
+    return {
+      models: [],
+      selectedOnlyModels: [
+        {
+          model: "model-a",
+          displayName: "A",
+          supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+        },
+      ],
+      modelLoadError: error ? "offline" : null,
+    };
+  };
+  await f.bridge.handle(f.input("/effort HIGH"));
+  await f.bridge.handle(f.input("/effort high extra"));
+  error = true;
+  await f.bridge.handle(f.input("/effort high"));
+  f.sdk.providers.models = async () => ({
+    models: [{ model: "model-a", supportedReasoningEfforts: [] }],
+  });
+  await f.bridge.handle(f.input("/effort"));
+  await f.bridge.flush();
+  assert.deepEqual(f.calls, [
+    f.calls[0],
+    ["update", { threadId: "thr_one", reasoningLevel: "high" }],
+  ]);
+  assert.ok(f.sent.some((s) => s.text.includes("Используй /effort")));
+  assert.ok(f.sent.some((s) => s.text.includes("Не удалось загрузить уровни")));
+  assert.ok(f.sent.some((s) => s.text.includes("нет доступных уровней")));
+});
+test("no write when a connected model changes during provider discovery", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  const defaultModels = f.sdk.providers.models;
+  f.sdk.providers.models = async () => {
+    f.sdk.threads.defaultExecutionOptions = async () => ({
+      model: "model-b",
+      reasoningLevel: "low",
+    });
+    return defaultModels();
+  };
+  await f.bridge.handle(f.input("/effort high"));
+  assert.deepEqual(
+    f.calls.map((x) => x[0]),
+    ["spawn"],
+  );
+});
+test("a forwarded effort command is content, never a setting change", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  await f.bridge.handle({ ...f.input("/effort high"), forwarded: true });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.store.list("chat:batch:").length, 1);
+});
+
+test("Reply to an old question after /new cannot spawn, confirm a pending batch, or change effort", async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  await f.bridge.handle(f.input("Run"));
+  f.setQuestions([ownerForm()]);
+  await f.bridge.observe();
+  await f.bridge.flush();
+  const replyTo = Number(
+    f.store.list<any>("chat:question:")[0].key.split(":").at(-1),
+  );
+  await f.bridge.handle(f.input("/new"));
+  await f.bridge.handle({ ...f.input("my reply"), replyTo });
+  f.store.put("chat:batch:100", {
+    ownerId: OWNER_ID,
+    topicId: 100,
+    id: "batch",
+    revision: "batch-1",
+    expires: Date.now() + 60000,
+    confirm: "proj_one",
+    parts: [{ messageId: 12, text: "unrelated" }],
+  });
+  await f.bridge.handle({ ...f.input("да"), replyTo });
+  await f.bridge.handle({ ...f.input("/effort high"), replyTo });
+  assert.equal(f.store.get<any>("chat:batch:100").confirm, "proj_one");
+  assert.deepEqual(
+    f.calls.map((x) => x[0]),
+    ["spawn"],
+  );
+  assert.ok(
+    f.store
+      .list<any>("chat:out:")
+      .filter((x) => x.value.text?.includes("прежнему подключению")).length >=
+      3,
+  );
 });

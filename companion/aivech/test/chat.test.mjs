@@ -91,3 +91,51 @@ test("owner-only durable ingress preserves topic, reply and callback; Tasks stay
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("the companion preserves forwarded command text and scopes Tasks even without automatic topics", async () => {
+  const { formatTasks } = await import("../dist/projects.js");
+  const root = mkdtempSync(join(tmpdir(), "bb-forward-test-"));
+  try {
+    const msg = {
+      message_id: 123,
+      message_thread_id: 44,
+      text: "/effort high",
+      forward_origin: { type: "hidden_user" },
+    };
+    assert.equal(
+      saveChatUpdate(
+        {
+          msg,
+          update: { update_id: 41 },
+          from: { id: OWNER_ID },
+          chat: { id: OWNER_ID },
+        },
+        root,
+      ),
+      true,
+    );
+    const saved = JSON.parse(
+      readFileSync(join(root, "bb-chat-inbox/41.json"), "utf8"),
+    );
+    assert.equal(saved.forwarded, true);
+    const result = formatTasks(
+      {
+        topics: [],
+        updatedAt: Date.now(),
+        chatBindings: [{ topicId: 44, projectId: "proj_one" }],
+        tasks: ["one", "two"].map((id) => ({
+          title: id,
+          key: "TASK-" + id,
+          tracker: "Tracker",
+          projectId: "proj_" + id,
+          status: "todo",
+        })),
+      },
+      44,
+    );
+    assert.ok(result.includes("TASK-one"));
+    assert.ok(!result.includes("TASK-two"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

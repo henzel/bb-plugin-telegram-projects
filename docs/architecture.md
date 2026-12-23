@@ -33,12 +33,14 @@ C4Context
   System(plugin, "Telegram Projects plugin", "BB settings UI, SQLite state, Telegram receiver and BB chat bridge")
   System_Ext(telegram, "Telegram Bot API", "Topics, messages, callbacks and voice files")
   System_Ext(bb, "BB", "Projects, threads, interactions, plugin RPC and storage")
+  System_Ext(tasks, "BB Tasks", "Trackers linked to BB projects")
   System_Ext(lane, "Lane Pilot", "Task runs read over plugin RPC")
   System_Ext(folders, "Project Folders", "Optional visibility and folder metadata")
   System_Ext(companion, "Aivech companion", "Optional SMS delivery and project/task commands")
   Rel(owner, telegram, "Sends commands, messages and voice")
   Rel(plugin, telegram, "Polls updates and sends messages")
   Rel(plugin, bb, "Uses SDK threads, settings, storage and plugin RPC")
+  Rel(plugin, tasks, "Lists projects, tasks and worker status over RPC")
   Rel(plugin, lane, "Calls list_runs and get_run_card")
   Rel(plugin, folders, "Reads folder visibility and metadata")
   Rel(companion, telegram, "Polls updates and sends SMS and command replies")
@@ -54,6 +56,8 @@ C4Context
 | `ingress.ts` | Filters Telegram updates and creates chat/tasks/pair/refusal/ignore ingress values. | (ingress.ts:14-70) |
 | `chat.ts` ChatBridge | Persists per-topic bindings, maps messages to BB threads and sends results back through Telegram. | (chat.ts:129-188) |
 | `model.ts` | Defines the state records and reconciles projects, tasks, events and Telegram topics. | (model.ts:1-54), (model.ts:140-183), (model.ts:249-279) |
+| `bb-tasks.ts` | Reads linked BB trackers, validates pages, snapshots task metadata and queues events. | BB Tasks RPC |
+| `owner-question.ts` | Validates official question forms and identifies changed content. | BB interactions |
 | `adapters.ts` | Wraps Telegram API, Env Catalog token lookup, Lane Pilot task RPC, and BB voice transcription. | (adapters.ts:12-69), (adapters.ts:138-175), (adapters.ts:176-226) |
 | companion | Optional Node service with SMS outbox, bot commands, and projection reader. | (companion/aivech/src/main.ts:11-70), (companion/aivech/src/bot.ts:14-51), (companion/aivech/src/projects.ts:19-32), (companion/aivech/src/locale.ts:222-224) |
 

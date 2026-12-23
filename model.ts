@@ -25,6 +25,8 @@ export type Topic = {
   introText?: string;
 };
 export type Event = {
+  source?: "tasks";
+  dueDate?: string | null;
   agencyTopicId?: number;
   /** BB thread reports (kind thread_*): who did what and where. */
   thread?: import("./events").ThreadCard & { threadId: string };
@@ -65,6 +67,7 @@ export const escapeHtml = (s: string) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 export const states: Record<string, string> = {
+  backlog: "В планах",
   todo: "К выполнению",
   in_progress: "В работе",
   in_review: "Нужна проверка",
@@ -123,11 +126,15 @@ export function formatEvent(
               ? tr("🆕 Новая задача")
               : e.kind === "started"
                 ? tr("▶️ Исполнитель начал работу")
-                : e.status === "done"
-                  ? tr("✅ Задача завершена")
-                  : e.status === "canceled"
-                    ? tr("⏹ Задача отменена")
-                    : tr("🔄 Статус задачи");
+                : e.kind === "due"
+                  ? tr("📅 Изменён срок")
+                  : e.status === "in_review"
+                    ? tr("👀 Нужна проверка")
+                    : e.status === "done"
+                      ? tr("✅ Задача завершена")
+                      : e.status === "canceled"
+                        ? tr("⏹ Задача отменена")
+                        : tr("🔄 Статус задачи");
   return (
     "<b>" +
     String(heading) +
@@ -139,7 +146,7 @@ export function formatEvent(
     String(escapeHtml(e.title.slice(0, 500))) +
     tr("</b>\nСтатус: ") +
     String(escapeHtml(tr(states[e.status] ?? e.status))) +
-    "" +
+    (e.dueDate ? tr("\nСрок: ") + escapeHtml(e.dueDate) : e.kind === "due" ? tr("\nСрок снят") : "") +
     String(
       e.detail ? "\n<code>" + escapeHtml(e.detail.slice(0, 300)) + "</code>" : "",
     ) +

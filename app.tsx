@@ -273,17 +273,33 @@ function problem(code: string, t: T) {
       "Бот ещё не привязан к вашему Telegram: откройте вкладку «Подключение».",
       "The bot is not linked to your Telegram yet: open the Connection tab.",
     ),
+    tasks_rpc_unavailable: t(
+      "Не удалось прочитать данные BB Tasks. Проверьте, включён ли плагин Tasks.",
+      "Could not read BB Tasks. Check that the Tasks plugin is running.",
+    ),
+    tasks_bad_answer: t(
+      "BB Tasks вернул неизвестный формат данных.",
+      "BB Tasks returned an unknown data format.",
+    ),
+    tasks_pagination_invalid: t(
+      "BB Tasks вернул неполный список. Изменения не применены.",
+      "BB Tasks returned an incomplete list. No changes were applied.",
+    ),
+    task_sources_unavailable: t(
+      "Для событий задач включите BB Tasks или Lane Pilot.",
+      "Enable BB Tasks or Lane Pilot to receive task events.",
+    ),
     lane_pilot_unavailable: t(
-      "Плагин Lane Pilot выключен или недоступен: события задач не приходят. Отчёты агентов работают.",
-      "The Lane Pilot plugin is disabled or unavailable: task events are not delivered. Agent reports still work.",
+      "Lane Pilot недоступен. Проверьте, включён ли плагин.",
+      "Lane Pilot is unavailable. Check that the plugin is running.",
     ),
     lane_pilot_bad_answer: t(
-      "Lane Pilot ответил в незнакомом формате: события задач не приходят. Отчёты агентов работают.",
-      "Lane Pilot answered in an unknown format: task events are not delivered. Agent reports still work.",
+      "Lane Pilot вернул неизвестный формат данных.",
+      "Lane Pilot returned an unknown data format.",
     ),
     topics_not_initialized: t(
-      "База плагина пустая, темы не созданы.",
-      "The plugin database is empty; no topics yet.",
+      "Автоматические темы проектов не настроены.",
+      "Automatic project topics have not been set up.",
     ),
     bot_configuration_unavailable: t(
       "Нет токена бота: сохрани его на вкладке «Подключение» или добавь в Env Catalog.",
@@ -298,6 +314,8 @@ function problem(code: string, t: T) {
       "Another process reads the bot's updates. Stop the second receiver.",
     ),
   };
+  if (code.startsWith("tasks_rpc_unavailable:"))
+    return known.tasks_rpc_unavailable + " (" + code.split(":")[1] + ")";
   return known[code] ?? code;
 }
 
@@ -311,9 +329,16 @@ function Overview(props: {
 }) {
   const { t, data } = props;
   if (!data) return null;
-  const problems = [data.error, data.chatError, data.ingressError].filter(
-    Boolean,
-  ) as string[];
+  const problems = Array.from(
+    new Set<string>(
+      [
+        data.error,
+        data.chatError,
+        data.ingressError,
+        ...(data.taskErrors ?? []),
+      ].filter(Boolean),
+    ),
+  );
   const stats: [string, string][] = [
     [
       t("Синхронизация", "Last sync"),
@@ -351,6 +376,13 @@ function Overview(props: {
             </div>
           ))}
         </div>
+        {data.taskSources?.includes("tasks") && (
+          <p className="text-sm text-muted-foreground">
+            {t("BB Tasks · связанных трекеров", "BB Tasks · linked trackers")}{" "}
+            {data.linkedTrackers}
+            {data.taskSources.includes("lane-pilot") ? " · Lane Pilot" : ""}
+          </p>
+        )}
         {problems.length ? (
           <ul className="space-y-2">
             {problems.map((p) => (
@@ -369,8 +401,8 @@ function Overview(props: {
           <div className="tg-inner space-y-2">
             <p className="text-sm">
               {t(
-                "Если темы бота уже есть, привяжи их командой bb telegram-projects bind <project-id> <topic-id>, иначе создай набор тем.",
-                "If the bot already has topics, bind them with bb telegram-projects bind <project-id> <topic-id>; otherwise create the topic set.",
+                "Можно продолжать в подключённых чатах. Чтобы получать уведомления по каждому проекту в отдельной теме, создай набор тем.",
+                "Connected chats keep working. Create project topics for a dedicated notification topic per project.",
               )}
             </p>
             <button
@@ -387,11 +419,10 @@ function Overview(props: {
     </>
   );
 }
-
 const COMMAND_GROUPS: { id: BotCommand["group"]; ru: string; en: string }[] = [
   { id: "topics", ru: "Темы и проекты", en: "Topics and projects" },
   { id: "chat", ru: "Чат с агентом", en: "Chat with the agent" },
-  { id: "agent", ru: "Настройка нового чата", en: "New chat setup" },
+  { id: "agent", ru: "Настройки чата", en: "Chat settings" },
   { id: "tasks", ru: "Задачи", en: "Tasks" },
 ];
 // What each command does, and whether Telegram's bot menu really shows it.
@@ -524,15 +555,15 @@ const GROUPS: {
         "task_done",
         "Задача завершена",
         "Task done",
-        "Задача принята: правки проверены и влиты.",
-        "A task was accepted: its changes passed the checks and merged.",
+        "Задача завершена в BB Tasks или принята в Lane Pilot.",
+        "A task was completed in BB Tasks or accepted in Lane Pilot.",
       ],
       ["task_created", "Новая задача", "New task", "", ""],
       ["task_started", "Исполнитель начал работу", "Worker started", "", ""],
       [
         "task_status",
-        "Задача отменена",
-        "Task canceled",
+        "Изменение статуса или срока",
+        "Status or due date changed",
         "",
         "",
       ],
@@ -540,8 +571,8 @@ const GROUPS: {
         "worker_error",
         "Ошибка исполнителя",
         "Worker error",
-        "Задача Lane Pilot заблокирована: агент не справился или ждёт человека.",
-        "A Lane Pilot task is blocked: the agent failed or needs a human.",
+        "Ошибка агента BB Tasks или блокировка задачи Lane Pilot.",
+        "A BB Tasks agent failed or a Lane Pilot task was blocked.",
       ],
     ],
   },
