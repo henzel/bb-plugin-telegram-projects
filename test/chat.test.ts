@@ -782,3 +782,32 @@ test("empty native profile catalog explains fallback after model selection", asy
     f.cleanup();
   }
 });
+
+test("Connect via /chats can reclaim a chat from a deleted Telegram topic", async () => {
+  const f = fixture();
+  try {
+    f.store.put("chat:binding:200", {
+      topicId: 200,
+      projectId: "proj_one",
+      threadId: "thr_one",
+      ready: false,
+      revision: "old",
+      cursor: 42,
+    });
+    await f.bridge.handle(f.input("/chats"));
+    await f.press("inspect");
+    await f.press("connect");
+    assert.deepEqual(
+      f.bridge.bindings().map((b) => [b.topicId, b.threadId]),
+      [[100, "thr_one"]],
+    );
+    assert.equal(f.calls.length, 0);
+    await f.bridge.handle(f.input("Continue"));
+    assert.deepEqual(
+      f.calls.map(([method, payload]) => [method, payload.threadId]),
+      [["send", "thr_one"]],
+    );
+  } finally {
+    f.cleanup();
+  }
+});

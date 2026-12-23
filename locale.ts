@@ -11,10 +11,10 @@ export const english: Record<string, string> = {
   "Больше 100 сообщений. Отмени подборку и раздели её на части.": "More than 100 messages. Cancel and split them into smaller batches.",
   "Файл больше 20 МБ. Отмени подборку и отправь файл через BB. ": "File over 20 MB. Cancel and send it through BB. ",
   "В начало": "Start over",
-  "Куда отправить? Можно дописать комментарий здесь.": "Where should I send these? You can add a comment here.",
+  "Куда отправить? Ответ и продолжение чата будут в этой теме. Можно дописать комментарий.": "Where should I send these? Replies and further conversation will be in this topic. You can add a comment.",
   "В каком проекте искать чат?": "Which project is the chat in?",
   "В каком проекте создать чат?": "Which project should I create the chat in?",
-  "Выбери чат для отправки": "Select the destination chat",
+  "Выбери чат. Ответы придут сюда.": "Choose a chat. Replies will arrive here.",
   "Нет доступных чатов.": "No chats available.",
   "✚ Новый чат · ": "✚ New chat · ",
   "Чаты · ": "Chats · ",
@@ -22,8 +22,7 @@ export const english: Record<string, string> = {
   "Выбрать существующий чат": "Choose an existing chat",
   "Пересылка отменена.": "Forwarding canceled.",
   "Сначала ответь на вопрос в чате BB. Подборка сохранена.": "Answer the question in BB first. Your messages are saved.",
-  "Открыть тему с ответом": "Open reply topic",
-  "Отправлено. Ответ придёт в уже подключённую тему.": "Sent. The reply will appear in the previously connected topic.",
+  "Чат подключён здесь. Ответы придут в эту тему.": "Chat connected here. Replies will arrive in this topic.",
   "Отправлено. Ответ придёт сюда.": "Sent. The reply will appear here.",
   "Отправка не подтверждена. Проверь чат в BB перед повтором.": "Delivery not confirmed. Check the BB chat before resending.",
   "Не удалось подготовить отправку. Подборка сохранена. Попробуй ещё раз или выбери другой чат.": "Could not prepare the request. Your messages are saved. Retry or select another chat.",
@@ -129,8 +128,8 @@ export const english: Record<string, string> = {
   Подключиться: "Connect",
   "Последний ответ": "Last reply",
   "← Чаты": "← Chats",
-  "Этот чат уже подключён к другой теме. Сначала отключи его там.":
-    "This chat is already connected to another topic. Disconnect it there first.",
+  "Для переноса чата сюда выбери его через /chats и нажми «Подключиться».":
+    "To move this chat here, select it in /chats and tap Connect.",
   "Смена модели доступна после завершения или остановки текущего запуска.":
     "You can change the model after the current run finishes or stops.",
   "Модель выбрана: ": "Model selected: ",

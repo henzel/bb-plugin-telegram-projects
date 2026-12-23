@@ -1110,6 +1110,11 @@ export default async function plugin(bb: BbPluginApi) {
     summary: "BB project topics, chats and Lane Pilot task notifications in Telegram",
     commands: [
       {
+        name: "resume-forward",
+        summary: "Move replies for a verified earlier forward without resending the request",
+        usage: "bb telegram-projects resume-forward <topic-id> <thread-id> <request-seq>",
+      },
+      {
         name: "chat-forget",
         summary: "Remove a topic binding and keep the chats",
         usage: "bb telegram-projects chat-forget <topic-id>",
@@ -1149,6 +1154,16 @@ export default async function plugin(bb: BbPluginApi) {
     ],
     async run(argv) {
       const [cmd, key, id] = argv.filter((x) => x !== "--json");
+      if (cmd === "resume-forward") {
+        if (!bridge || !id || !key || argv.length !== 4)
+          return { exitCode: 1, stderr: "topic_thread_request_required" };
+        try {
+          const moved = await bridge.resumeForward(Number(key), id, Number(argv[3]));
+          return { exitCode: 0, stdout: moved ? "Replies moved" : "Already connected" };
+        } catch {
+          return { exitCode: 1, stderr: "forward_not_verified_or_topic_busy" };
+        }
+      }
       if (cmd === "chat-forget") {
         const topicId = Number(key);
         if (!bridge || !Number.isSafeInteger(topicId) || topicId < 0)
@@ -1365,7 +1380,6 @@ export default async function plugin(bb: BbPluginApi) {
                 confirmNewChat: () => confirmNewChat,
                 language: () => language,
                 wake: wakeChat,
-                botName: () => username,
                 hiddenTargets: async () => new Set(
                   (await settings.get()).hideWithFolders ? (await folderState()).hidden : [],
                 ),
